@@ -1,0 +1,23 @@
+# ローカルの作業データ
+/dist/
+/local/
+/private/
+/backup/
+/staging/
+__pycache__/
+*.pyc
+*.log
+.env
+.env.*
+!.env.example
+rclone.conf
+*.muxbak
+*.sav
+*.srm
+*.state*
+ROMS/
+roms/
+save/
+saves/
+*.pem
+*.key
