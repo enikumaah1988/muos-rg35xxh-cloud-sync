@@ -41,9 +41,13 @@ def plain_chain(root, path):
         assert_plain(item)
 
 
+def raise_walk_error(error):
+    raise error
+
+
 def manifest(root, suffixes):
     content = {}
-    for base, dirs, files in os.walk(root, followlinks=False):
+    for base, dirs, files in os.walk(root, onerror=raise_walk_error, followlinks=False):
         for leaf in (Path(base) / name for name in [*dirs, *files]):
             status = assert_plain(leaf)
             if stat.S_ISDIR(status.st_mode):
@@ -159,7 +163,7 @@ def execute(root, device, core, kind, executable, phase, trigger="manual", runne
             raise RuntimeError("使用するrcloneの必須オプションを確認できません")
         command = [*base, "bisync", str(left), str(right), "--workdir", str(state),
                    "--filters-file", str(filters), "--check-access", "--max-delete", "20",
-                   "--compare", "size,modtime,checksum",
+                   "--compare", "size,checksum",
                    "--conflict-resolve", "none", "--conflict-loser", "num", "--suffix-keep-extension", "--max-lock", "2m",
                    "--backup-dir1", str(log / "left-backup"), "--backup-dir2", str(log / "right-backup"),
                    "--resilient", "--recover"]
@@ -177,10 +181,20 @@ def execute(root, device, core, kind, executable, phase, trigger="manual", runne
             with pending.open("x", encoding="utf-8") as f:
                 f.write(start+"\n")
         try:
-            result = runner(command, env=env, cwd=root, capture_output=True, timeout=300)
+            result = runner(command, env=env, cwd=root, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=300)
             report.update(status="blocked", exit_code=result.returncode)
             if result.returncode:
                 raise RuntimeError(f"rclone停止（終了コード {result.returncode}）")
+            current = [manifest(side, KINDS[kind]) for side in (left, right)]
+            report["counts_after"] = [len(entries) for entries in current]
+            if current[0] != current[1]:
+                report["status"] = "verification_failed"
+                raise RuntimeError("同期後の内容が一致しません")
+            if phase == "initial" and current[0] != {**previous[0], **previous[1]}:
+                report["status"] = "verification_failed"
+                raise RuntimeError("初回同期の内容が事前一覧の和集合と一致しません")
+            report["verified"] = True
             if phase == "initial":
                 with stamp.open("x", encoding="utf-8") as f:
                     f.write(start+"\n")

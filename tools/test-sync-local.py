@@ -4,7 +4,6 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
-import subprocess
 
 spec = importlib.util.spec_from_file_location("sync_local", Path(__file__).with_name("sync-local.py"))
 sync = importlib.util.module_from_spec(spec)
@@ -30,14 +29,8 @@ def main():
         a, b = pair / "left", pair / "right"
         another = sync.prepare_pair(root, "android", "snes", "save")
         (another / "left" / "other.srm").write_bytes(b"outside selection")
-        def child(*args, **kwargs):
-            result = subprocess.run(*args, **kwargs)
-            if result.returncode:
-                message = result.stderr.decode(errors="replace") if isinstance(result.stderr, bytes) else result.stderr
-                print(message.replace(str(root), "<test-root>"))
-            return result
         def run(mode, trigger="manual"):
-            return sync.execute(root, "rg35xxh", "snes", "save", args.rclone, mode, trigger, runner=child)
+            return sync.execute(root, "rg35xxh", "snes", "save", args.rclone, mode, trigger)
         refuses(lambda: run("run"), RuntimeError)
         refuses(lambda: run("initial", "before-game"), ValueError)
         refuses(lambda: sync.prepare_pair(root, "..", "snes", "save"), ValueError)

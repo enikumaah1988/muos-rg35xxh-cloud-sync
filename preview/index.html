@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloud Sync</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a1016;color:#edf5f5;font:17px "Noto Sans CJK JP",sans-serif}
+main{width:min(640px,100%);height:480px;margin:auto;background:#101d25;display:grid;grid-template-rows:73px 1fr 52px}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:0 24px;background:#162730}
+h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:.02em}h2{font-size:21px}header span,small{color:#9eb9c0}
+section{padding:16px 24px;min-height:0;overflow:auto}section p{margin:7px 0;color:#a9c1c8}
+.status{padding:10px 15px;margin-bottom:12px;border-left:4px solid #7cdbb4;background:#1a3038}
+.status p{margin:3px 0;font-size:14px} progress{width:100%;height:8px;accent-color:#81e7bc}
+button{width:100%;padding:7px 12px;margin:0 0 5px;text-align:left;color:inherit;background:#1c303a;border:2px solid transparent;border-radius:5px;font:inherit;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
+button:focus-visible{outline:0;border-color:#81e7bc;background:#254743}button:disabled{opacity:.56;cursor:default}
+button small{font-size:13px}footer{font-size:14px;color:#b7d2d5}
+kbd{display:inline-grid;place-items:center;min-width:23px;height:23px;margin-right:4px;border:1px solid #829ca5;border-radius:5px;font:inherit;color:#fff}
+</style>
+<main>
+<header><h1>Cloud Sync</h1><span>RG35XX H · 模擬画面</span></header>
+<section id="screen" aria-label="同期画面"></section>
+<footer><span><kbd>↑↓</kbd> 選択</span><span><kbd>A</kbd> 決定</span><span><kbd>B</kbd> 戻る</span></footer>
+</main>
+<script>
+const screen = document.querySelector('#screen');
+const pages = [];
+let online = true;
+let timing = '手動のみ';
+let status = '同期できます';
+let last = '未実行';
+let progress = -1;
+let outcome = '未実行';
+let hasConflict = false;
+let needsRecovery = false;
+const options = [
+  ['セーブデータ', true], ['ROM', false], ['セーブステート', false],
+  ['ゲーム設定', false], ['メタデータ', false]
+];
+function line(text) {
+  const p = document.createElement('p');
+  p.textContent = text;
+  screen.append(p);
+}
+function button(label, action, detail = '', disabled = false) {
+  const item = document.createElement('button');
+  item.textContent = label;
+  item.disabled = disabled;
+  if (detail) {
+    const hint = document.createElement('small');
+    hint.textContent = detail;
+    item.append(hint);
+  }
+  item.addEventListener('click', action);
+  screen.append(item);
+}
+function open(title, render) {
+  pages.push({title, render});
+  show();
+}
+function show(focus = 0) {
+  screen.replaceChildren();
+  const {title, render} = pages.at(-1);
+  if (title) {
+    const heading = document.createElement('h2');
+    heading.textContent = title;
+    screen.append(heading);
+  }
+  render();
+  const buttons = screen.querySelectorAll('button:not(:disabled)');
+  buttons[Math.min(focus, buttons.length - 1)]?.focus({preventScroll:true});
+}
+function back() {
+  if (pages.length > 1) {
+    pages.pop();
+    show();
+  }
+}
+function start(recover = false) {
+  if (!online || progress >= 0 || (needsRecovery && !recover)) return;
+  progress = 0;
+  status = recover ? '復旧中' : '同期中';
+  show();
+  const timer = setInterval(() => {
+    progress += 25;
+    if (progress >= 100 || !online) {
+      clearInterval(timer);
+      progress = -1;
+      needsRecovery = !online;
+      if (online) {
+        hasConflict = true;
+        outcome = '5 件を照合 · 競合 1 件を保全';
+        last = new Date().toLocaleString('ja-JP', {hour12:false});
+        status = '同期完了';
+      } else {
+        outcome = '通信中断';
+        status = '復旧が必要です';
+      }
+    }
+    if (pages.length === 1) show();
+  }, 280);
+}
+function scope() {
+  line('RG35XX H ／ SNES ／ Snes9x');
+  options.forEach(([label, enabled], index) => {
+    button(label, () => {options[index][1] = !enabled; show(index);}, enabled ? '有効' : '無効');
+  });
+  line('PS2・DS の ROM はこの例では対象外です。');
+}
+function settings() {
+  button('Wi-Fi（模擬）', () => {
+    online = !online;
+    if (progress < 0) status = needsRecovery ? '復旧が必要です' : '同期できます';
+    show();
+  }, online ? 'オン' : 'オフ');
+  button('同期タイミング', () => {
+    timing = timing === '手動のみ' ? '手動＋ゲーム前後' : '手動のみ';
+    show(1);
+  }, timing);
+  line('オフライン時は同期を見送り、ゲームは起動できます。');
+}
+function result() {
+  line(outcome);
+  button('競合を確認', () => open('競合を確認', () => {
+    line(hasConflict ? '架空ゲームの端末版と共有版を両方保全しました。' : '競合はありません。');
+    button('戻る', back);
+  }));
+  button('エラー・復旧', () => open('エラー・復旧', () => {
+    line(needsRecovery ? '通信中断。再接続後に復旧を開始できます。' : '未解決のエラーはありません。');
+    button('照合して再試行', () => {back(); back(); start(true);}, '', !needsRecovery || !online);
+    button('戻る', back);
+  }));
+  button('戻る', back);
+}
+function home() {
+  const panel = document.createElement('div');
+  panel.className = 'status';
+  panel.setAttribute('aria-live', 'polite');
+  const heading = document.createElement('h2');
+  heading.textContent = online ? status : 'オフライン';
+  const stamp = document.createElement('p');
+  stamp.textContent = '最終成功 ' + last;
+  panel.append(heading, stamp);
+  if (progress >= 0) {
+    const bar = document.createElement('progress');
+    bar.max = 100;
+    bar.value = progress;
+    bar.setAttribute('aria-label', '同期進捗');
+    panel.append(bar);
+  }
+  screen.append(panel);
+  button('今すぐ同期', () => start(), progress >= 0 ? progress + '%' : '手動', !online || progress >= 0 || needsRecovery);
+  button('同期対象', () => open('同期対象', scope), '機種・コア・データ種別');
+  button('結果・競合・エラー', () => open('同期結果', result), outcome);
+  button('設定', () => open('同期設定', settings), timing);
+}
+document.addEventListener('keydown', event => {
+  const buttons = [...screen.querySelectorAll('button:not(:disabled)')];
+  const index = buttons.indexOf(document.activeElement);
+  const key = event.key.toLowerCase();
+  if (key === 'arrowdown' || key === 'arrowup') {
+    event.preventDefault();
+    const next = index < 0 ? 0 : index + (key === 'arrowdown' ? 1 : -1);
+    buttons[(next + buttons.length) % buttons.length]?.focus();
+  } else if (key === 'a' || key === 'b' || key === 'escape') {
+    event.preventDefault();
+    if (key === 'a') buttons[index]?.click();
+    else back();
+  }
+});
+open('', home);
+</script>

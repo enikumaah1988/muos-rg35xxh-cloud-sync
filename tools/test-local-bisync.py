@@ -34,7 +34,7 @@ def main():
         def argv(pair, *flags):
             left, right, state = pair
             return [*base, "bisync", str(left), str(right), "--workdir", str(state),
-                    "--check-access", "--max-delete", "20", *flags]
+                    "--check-access", "--max-delete", "20", "--compare", "size,checksum", *flags]
 
         def sync(pair, *flags, success=True):
             result = subprocess.run(argv(pair, *flags), env=env, cwd=root, capture_output=True, text=True, timeout=80)
