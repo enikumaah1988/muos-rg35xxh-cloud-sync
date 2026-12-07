@@ -7,11 +7,15 @@ import subprocess
 from uuid import uuid4
 
 from cloud_sync import SyncError, choose_version, validate_names
+from sync_lab_actions import (
+    action_details, apply_choice, confirmation, finalize_outcome, find_archive, indexed, fingerprint,
+)
+from sync_lab_safety import capacity_plan, evidence_record, preserve_evidence, verify_evidence
 from sync_lab_storage import (
     check_file, copy_tree, directory, flush_dir, inventory, lock, new_dir, read, require, save,
 )
 
-SCHEMA = 2
+SCHEMA = 3
 EMPTY = {"generation": 0, "transaction": None, "files": {}}
 TERMINAL = {"complete", "stale", "deferred"}
 PHASES = (
@@ -33,6 +37,7 @@ def create_lab(root):
     save(root / "LAB", SCHEMA)
     new_dir(root / "devices")
     new_dir(root / "staging")
+    new_dir(root / "evidence")
     cloud = new_dir(root / "cloud")
     new_dir(cloud / "generations")
     new_dir(cloud / "objects")
@@ -44,7 +49,7 @@ def device_path(root, name, *, registering=False):
     root = checked_root(root)
     require(read(root / "LAB") == SCHEMA, "invalid_lab")
     require(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", name), "invalid_device")
-    for folder in ("devices", "cloud", "staging"):
+    for folder in ("devices", "cloud", "staging", "evidence"):
         directory(root / folder)
     device = root / "devices" / name
     if not registering:
@@ -54,12 +59,14 @@ def device_path(root, name, *, registering=False):
     return device
 
 
-def register(root, name):
+def register(root, name, *, scope=None):
     device = new_dir(device_path(root, name, registering=True))
     for folder in ("files", "transactions"):
         new_dir(device / folder)
     (device / "gate").touch()
     save(device / "baseline", EMPTY)
+    save(device / "scope", scope or {"id": "dummy-scope", "core": "dummy-core", "kind": "save"})
+    save(device / "outcome", {"last": None, "conflicts": {}, "inventory": {}, "resync": False})
     save(device / "pending", None)
     save(device / "start", None)
     save(device / "policy", {"enabled": True})
@@ -107,7 +114,7 @@ def journals(device):
     return active
 
 
-def plan(before):
+def plan(before, action=None):
     local, remote, base = (before[key] for key in ("local", "remote", "baseline"))
     validate_names(local, remote, base)
     winners, conflicts, keep = {}, {}, {}
@@ -124,7 +131,7 @@ def plan(before):
             if name in conflicts and version in conflicts[name].values():
                 category = "conflict"
             keep.setdefault(name, {})[side] = {"sha256": version, "category": category}
-    return {"winners": winners, "conflicts": conflicts, "keep": keep}
+    return apply_choice({"winners": winners, "conflicts": conflicts, "keep": keep}, action)
 
 
 def phase(transaction, record, value, **fields):
@@ -186,7 +193,7 @@ def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
     return folder, record
 
 
-def prepare(root, name, *, online=True, checkpoint=lambda _: None):
+def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None, confirm=None):
     if not online:
         return "offline"
     device = device_path(root, name)
@@ -205,21 +212,35 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None):
             check_snapshot(cloud, baseline)
         before = {"local": inventory(device / "files"), "remote": shared["files"],
                   "baseline": baseline["files"]}
-        if baseline == shared and before["local"] == shared["files"]:
-            if read(device / "game")["unsent"]:
+        action = None
+        if request is not None:
+            action = action_details(device, request, shared, baseline, before["local"])
+            token = confirmation(action)
+            if confirm is None:
+                return {**action, "confirmation": token}
+            require(confirm == token, "reconfirmation_required")
+            if action["sha256"] is None:
+                return "deferred"
+        if action is None and baseline == shared and before["local"] == shared["files"] and indexed(device)["last"]:
+            game = read(device / "game")
+            outcome = indexed(device)
+            stamp = fingerprint(device / "files")
+            if outcome["resync"] or outcome["inventory"] != stamp:
+                save(device / "outcome", {**outcome, "inventory": stamp, "resync": False})
+            if game["unsent"]:
                 save(device / "game", {"settled": True, "unsent": False})
             return "noop"
         operation = uuid4().hex
         record = {"id": operation, "schema": SCHEMA, "phase": "preflight",
                   "mode": "initial" if baseline == EMPTY else "normal",
-                  "head": shared, "baseline_before": baseline, "before": before,
+                  "head": shared, "baseline_before": baseline, "before": before, "action": action,
                   "error": None, "finalized": False}
         intent = {"record": record, "sealed": False}
         save(device / "start", intent, hook=lambda step: checkpoint("start_intent_" + step))
         checkpoint("start_intent")
         transaction, record = finish_start(device, cloud, intent, checkpoint)
         checkpoint("preflight")
-        phase(transaction, record, "planned", plan=plan(before))
+        phase(transaction, record, "planned", plan=plan(before, action))
         checkpoint("planned")
         return operation
 
@@ -239,8 +260,11 @@ def allowed_local(device, record, *, published):
 def source_for(device, cloud, record, name, content):
     if content in (record["before"]["remote"].get(name), record["before"]["baseline"].get(name)):
         return object_path(cloud, content)
-    require(content == record["before"]["local"].get(name), "missing_source")
-    return device / "files" / name
+    if content == record["before"]["local"].get(name):
+        return device / "files" / name
+    action = record.get("action")
+    require(action and (name, content) == (action["name"], action["sha256"]), "missing_source")
+    return find_archive(device, action["origin"], name, content)
 
 
 def archive_versions(device, cloud, transaction, record, limit, checkpoint):
@@ -273,7 +297,7 @@ def changes(record):
             if content != before["local"].get(name) or content != before["remote"].get(name)}
 
 
-def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fds):
+def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fds, transfer_observer):
     delta = changes(record)
     if not delta:
         return None, 0
@@ -293,13 +317,19 @@ def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fd
         copy_tree(origin, name, source, content)
         checkpoint("stage_file")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
-    result = subprocess.run(
+    with subprocess.Popen(
         [str(rclone.resolve(strict=True)), "--config", str(config), "--cache-dir",
          str(folder / "cache"), "bisync", str(left), str(right), "--workdir",
          str(work), "--compare", "size,checksum", "--resync"],
         env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
-    )
-    require(result.returncode == 0, "bisync_failed")
+    ) as process:
+        if transfer_observer:
+            transfer_observer(process.pid)
+        try:
+            require(process.wait() == 0, "bisync_failed")
+        finally:
+            if transfer_observer:
+                transfer_observer(None)
     require(inventory(left) == inventory(right) == delta, "stage_integrity")
     checkpoint("stage_verified")
     return folder / "left", total
@@ -357,7 +387,7 @@ def clear_cloud_pending(cloud, transaction):
 
 
 def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limit=None,
-            checkpoint=lambda _: None, transaction_id=None):
+            checkpoint=lambda _: None, transaction_id=None, capacity_limits=None, transfer_observer=None):
     device = device_path(root, name)
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate") as device_fd, lock(cloud / "gate") as cloud_fd:
@@ -374,9 +404,14 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
                 completed = read(previous / "journal")
                 require(recover and completed["phase"] == "complete" and completed["finalized"],
                         "wrong_transaction")
-                check_snapshot(cloud, snapshot(completed))
+                expected = snapshot(completed)
+                check_snapshot(cloud, expected)
+                require(verify_evidence(cloud.parent, completed["id"], expected)
+                        == evidence_record(device, completed, expected), "evidence_mismatch")
                 verify_preservation(previous, completed)
-                return "ok"
+                if snapshot(completed) == cloud_head(cloud)["snapshot"]:
+                    return "already_complete"
+                return "historical_complete"
         require(transaction is not None, "no_transaction")
         require(recover or record["phase"] == "planned" and not record.get("started"),
                 "recovery_required")
@@ -384,13 +419,16 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
             require(recover and record["finalized"], "recovery_required")
             clean_staging(cloud, record)
             save(device / "pending", None)
-            return "replan" if record["phase"] == "stale" else "deferred"
+            if record["phase"] == "deferred":
+                return "deferred"
+            return "reconfirmation_required" if record.get("action") else "replan"
         if not read(device / "policy")["enabled"]:
             return "disabled"
         phase(transaction, record, record["phase"], started=True)
         try:
             return resume(device, cloud, transaction, record, rclone, archive_limit,
-                          stage_limit, checkpoint, (device_fd, cloud_fd))
+                          stage_limit, checkpoint, (device_fd, cloud_fd), capacity_limits,
+                          transfer_observer)
         except (SyncError, OSError) as error:
             record["error"] = str(error) if isinstance(error, SyncError) else "filesystem_error"
             try:
@@ -401,44 +439,56 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
 
 
 def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limit,
-           checkpoint, pass_fds):
+           checkpoint, pass_fds, capacity_limits, transfer_observer):
     current_phase = record["phase"]
     head = cloud_head(cloud)
-    require(current_phase == "complete" or head["pending"] in (None, transaction.name),
-            "cloud_recovery_required")
     if current_phase == "preflight":
-        phase(transaction, record, "planned", plan=plan(record["before"]))
-    require(record["plan"] == plan(record["before"]), "invalid_plan")
+        phase(transaction, record, "planned", plan=plan(record["before"], record.get("action")))
+    require(record["plan"] == plan(record["before"], record.get("action")), "invalid_plan")
     expected = snapshot(record)
     shared_changed = expected != record["head"]
     before_publication = current_phase in {"preflight", "planned", "archived", "staged"}
     already_published = shared_changed and head == {"snapshot": expected, "pending": transaction.name}
+    require(current_phase == "complete" or not shared_changed and not before_publication
+            or head["pending"] in (None, transaction.name), "cloud_recovery_required")
     baseline = read(device / "baseline")
     require(baseline == record["baseline_before"] or (
         current_phase in {"verified", "baseline_committed", "complete"} and baseline == expected
     ), "baseline_changed")
     if before_publication and head["snapshot"] != record["head"] and not already_published:
+        require(head["snapshot"]["generation"] > record["head"]["generation"], "cloud_state_unknown")
+        check_snapshot(cloud, head["snapshot"])
         allowed_local(device, record, published=False)
         phase(transaction, record, "stale", finalized=True, error="generation_changed")
         clean_staging(cloud, record)
         save(device / "pending", None)
-        return "replan"
+        return "reconfirmation_required" if record.get("action") else "replan"
     if shared_changed and current_phase != "complete":
         require(already_published or before_publication and head["snapshot"] == record["head"],
                 "cloud_state_unknown")
     if before_publication and not already_published:
+        action = record.get("action")
+        if action:
+            require(action_details(device, action["request"], record["head"], record["baseline_before"],
+                                   record["before"]["local"]) == action, "reconfirmation_required")
         allowed_local(device, record, published=False)
         check_snapshot(cloud, record["head"])
         check_snapshot(cloud, record["baseline_before"])
+        capacity = capacity_plan(device, cloud, transaction, record, expected, source_for, object_path,
+                                 capacity_limits, archive_limit, stage_limit)
+        phase(transaction, record, record["phase"], capacity=capacity)
         archived = archive_versions(device, cloud, transaction, record, archive_limit, checkpoint)
         verify_preservation(transaction, record)
         phase(transaction, record, "archived", archived_bytes=archived)
         stage_root, staged = stage(device, cloud, transaction, record, rclone, stage_limit,
-                                  checkpoint, pass_fds)
-        phase(transaction, record, "staged", staged_bytes=staged)
+                                  checkpoint, pass_fds, transfer_observer)
+        protected = preserve_evidence(device, transaction, record, expected, checkpoint)
+        phase(transaction, record, "staged", staged_bytes=staged, evidence_bytes=protected)
         copied = publish_cloud(cloud, transaction, record, stage_root, checkpoint)
         phase(transaction, record, "cloud_published", shared_bytes=copied)
     check_snapshot(cloud, expected)
+    require(verify_evidence(cloud.parent, record["id"], expected)
+            == evidence_record(device, record, expected), "evidence_mismatch")
     verify_preservation(transaction, record)
     if current_phase == "complete":
         require(baseline == expected and inventory(device / "files") == expected["files"],
@@ -463,13 +513,16 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         save(device / "game", {"settled": True, "unsent": False})
         phase(transaction, record, "complete", error=None)
         checkpoint("after_complete")
+    latest = cloud_head(cloud)["snapshot"]
+    require(latest == expected or latest["generation"] > expected["generation"], "cloud_state_unknown")
+    finalize_outcome(device, record, expected, latest, inventory_stamp=fingerprint(device / "files"))
     clear_cloud_pending(cloud, transaction)
     checkpoint("after_shared_clear")
     clean_staging(cloud, record)
     phase(transaction, record, "complete", error=None, finalized=True)
     checkpoint("before_local_clear")
     save(device / "pending", None)
-    return "ok"
+    return "ok" if expected == latest else "resync_required"
 
 
 def defer_before_publication(root, name):
@@ -492,7 +545,7 @@ def defer_before_publication(root, name):
         return "deferred"
 
 
-def inspect_handoff(root):
+def inspect_handoff(root, *, details=False):
     """共有側の事実を照合する。旧所有端末の権限を変更しない。"""
     cloud = checked_root(root) / "cloud"
     directory(cloud)
@@ -501,5 +554,14 @@ def inspect_handoff(root):
         check_snapshot(cloud, head["snapshot"])
         owner = head["pending"]
         require(owner is None or owner == head["snapshot"]["transaction"], "cloud_state_unknown")
-        return {"generation": head["snapshot"]["generation"], "operation": owner,
-                "status": "owner_recovery_required" if owner else "idle"}
+        evidence = None
+        if owner:
+            evidence = verify_evidence(cloud.parent, owner, head["snapshot"])
+            require(evidence["plan"] == plan(evidence["before"], evidence["action"])
+                    and evidence["plan"]["winners"] == head["snapshot"]["files"],
+                    "evidence_plan_mismatch")
+        result = {"generation": head["snapshot"]["generation"], "operation": owner,
+                  "status": "owner_recovery_required" if owner else "idle"}
+        if details:
+            result["evidence"] = evidence
+        return result

@@ -9,8 +9,9 @@ import time
 
 from cloud_sync import SyncError
 
-from sync_lab import device_path, journals
-from sync_lab_storage import lock, read, require, save
+from sync_lab import check_snapshot, cloud_head, device_path, journals
+from sync_lab_actions import fingerprint, indexed
+from sync_lab_storage import inventory, lock, read, require, save
 
 
 def set_enabled(root, name, enabled):
@@ -20,37 +21,60 @@ def set_enabled(root, name, enabled):
         save(device / "policy", {"enabled": enabled})
 
 
-def status_locked(device, online):
+def status_locked(device, online, *, verify=False):
     game = read(device / "game")
-    try:
-        pending = journals(device)[0] is not None
-    except (SyncError, OSError):
-        pending = True
-    conflicts = []
-    if not pending:
-        for transaction in sorted((device / "transactions").iterdir()):
-            record = read(transaction / "journal")
-            if record["phase"] == "complete" and record["plan"]["conflicts"]:
-                conflicts.append(transaction.name)
-    return {"recovery": pending, "unsettled": not game["settled"], "unsent": game["unsent"],
-            "conflicts": conflicts, "offline": not online,
-            "synced": not (pending or conflicts or not game["settled"] or game["unsent"])}
+    baseline = read(device / "baseline")
+    recovery = bool(read(device / "pending") or read(device / "start"))
+    outcome = indexed(device)
+    last = outcome["last"]
+    if not recovery and last:
+        journal = read(device / "transactions" / last["id"] / "journal")
+        require(journal["phase"] == "complete" and journal["finalized"]
+                and last["snapshot"] == baseline["transaction"], "outcome_mismatch")
+    changed = (inventory(device / "files") != baseline["files"] if verify
+               else fingerprint(device / "files") != outcome["inventory"])
+    cloud_snapshot = None
+    if online:
+        cloud = device.parent.parent / "cloud"
+        with lock(cloud / "gate"):
+            head = cloud_head(cloud)
+            cloud_snapshot = head["snapshot"]
+            if verify:
+                check_snapshot(cloud, cloud_snapshot)
+            if head["pending"]:
+                recovery = True
+    resync = outcome["resync"] or (cloud_snapshot is not None and cloud_snapshot != baseline)
+    conflicts = sorted(outcome["conflicts"])
+    unsent = game["unsent"] or changed
+    return {"initial_unsynced": last is None, "last_success": last, "local_changed": changed,
+            "content_verified": verify, "recovery": recovery, "unsettled": not game["settled"],
+            "unsent": unsent, "conflicts": conflicts, "offline": not online,
+            "shared_unconfirmed": cloud_snapshot is None, "resync_required": resync,
+            "synced": bool(last and verify and online and not (
+                recovery or conflicts or not game["settled"] or unsent or resync))}
 
 
-def game_status(root, name, *, online=True):
+def game_status(root, name, *, online=True, verify=False):
     device = device_path(root, name)
     with lock(device / "gate"):
-        return status_locked(device, online)
+        return status_locked(device, online, verify=verify)
 
 
 @contextmanager
 def game_session(root, name):
     device = device_path(root, name)
     with lock(device / "gate") as gate_fd:
-        status = status_locked(device, True)
-        require(not status["recovery"], "recovery_required")
-        require(not status["unsettled"], "save_unsettled")
-        require(not status["conflicts"], "unresolved_conflict")
+        # 起動可否は端末の確定状態を使う。Wi-Fi や全件照合を待たない。
+        require(not read(device / "pending") and not read(device / "start"), "recovery_required")
+        require(read(device / "game")["settled"], "save_unsettled")
+        outcome = indexed(device)
+        require(not outcome["conflicts"], "unresolved_conflict")
+        require(not outcome["resync"], "resync_required")
+        if outcome["last"]:
+            journal = read(device / "transactions" / outcome["last"]["id"] / "journal")
+            require(journal["phase"] == "complete" and journal["finalized"]
+                    and outcome["last"]["snapshot"] == read(device / "baseline")["transaction"],
+                    "outcome_mismatch")
         # ランチャーはエミュレーターにもロック記述子を継承させる。
         save(device / "game", {"settled": False, "unsent": True})
         yield gate_fd

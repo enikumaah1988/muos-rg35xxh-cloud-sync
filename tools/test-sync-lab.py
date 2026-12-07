@@ -1,5 +1,6 @@
 """架空セーブで永続同期、別プロセスによる強制終了、復旧を検証する。"""
 import argparse
+import json
 import os
 from pathlib import Path
 import selectors
@@ -12,6 +13,7 @@ import unittest
 
 from cloud_sync import SyncError
 from sync_lab import advance, check_snapshot, create_lab, defer_before_publication, inspect_handoff, object_path, prepare, register
+from sync_lab_actions import conflict_history, indexed
 from sync_lab_game import confirm_save, game_session, game_status, run_with_deadline, set_enabled
 from sync_lab_storage import digest, inventory, read, save, write_tree
 
@@ -74,11 +76,11 @@ class LabTest(unittest.TestCase):
             os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=8)
 
-    def recover(self, name, operation):
+    def recover(self, name, operation, expected="ok"):
         result = subprocess.run(self.command(name, "recover", "--transaction", operation),
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "ok")
+        self.assertEqual(result.stdout.strip(), expected)
 
     def sync(self, name):
         operation = prepare(self.root, name)
@@ -210,7 +212,7 @@ class LabTest(unittest.TestCase):
                 expected = {"game.srm": b"remote", "download.srm": b"download",
                             **{f"new{i}.srm": b"second" for i in range(index + 1)}}
                 self.assert_complete(device, operation, expected)
-                self.recover(device, operation)
+                self.recover(device, operation, "already_complete")
                 self.assertEqual(self.head()["snapshot"]["generation"], previous["generation"] + 1)
 
     def test_normal_kill_during_partial_local_publication(self):
@@ -529,13 +531,197 @@ class LabTest(unittest.TestCase):
             self.assertEqual(prepare(self.root, "b"), "noop")
         self.assertEqual(len(list((self.device("b") / "transactions").iterdir())), 1)
         self.assertEqual(len(list((self.cloud / "generations").iterdir())), 1)
-        self.assertEqual(game_status(self.root, "b", online=False), {
-            "recovery": False, "unsettled": False, "unsent": False,
-            "conflicts": [operation], "offline": True, "synced": False})
+        status = game_status(self.root, "b", online=False)
+        self.assertTrue(status["offline"])
+        self.assertTrue(status["shared_unconfirmed"])
+        self.assertFalse(status["synced"])
+        self.assertEqual(len(status["conflicts"]), 1)
+        self.assertEqual(indexed(self.device("b"))["conflicts"][status["conflicts"][0]]["origin"], operation)
         result = subprocess.run(self.command("b", "game"), capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertIn("unresolved_conflict", result.stderr)
         self.assertEqual((self.files("b") / "game.srm").read_bytes(), b"remote")
+
+
+    def action(self, name, request):
+        options = {
+            "resolve": ("--conflict", "--choice"),
+            "restore": ("--origin", "--name", "--sha256"),
+        }[request["kind"]]
+        arguments = [item for option in options for item in (option, request[
+            {"--conflict": "id"}.get(option, option[2:])
+        ])]
+        command = self.command(name, request["kind"], *arguments)
+        preview = json.loads(subprocess.check_output(command, text=True, timeout=8))
+        return subprocess.check_output([*command, "--confirm", preview["confirmation"]],
+                                       text=True, timeout=8).strip()
+
+    def make_conflicts(self, *names):
+        for name in names:
+            self.put("a", name, b"remote " + name.encode())
+            self.put("b", name, b"local " + name.encode())
+        self.sync("a")
+        operation = self.sync("b")
+        return operation, {item["name"]: key for key, item in indexed(self.device("b"))["conflicts"].items()}
+
+    def test_initial_offline_and_checked_current_status(self):
+        status = game_status(self.root, "a")
+        self.assertTrue(status["initial_unsynced"])
+        self.assertFalse(status["synced"])
+        self.assertIsNone(status["last_success"])
+        self.put("a", "game.srm", b"save")
+        operation = self.sync("a")
+        self.assertTrue(game_status(self.root, "a", verify=True)["synced"])
+        offline = game_status(self.root, "a", online=False)
+        self.assertTrue(offline["shared_unconfirmed"])
+        self.assertFalse(offline["synced"])
+        self.assertEqual(offline["last_success"]["id"], operation)
+        self.put("a", "game.srm", b"edit")
+        current = game_status(self.root, "a")
+        self.assertTrue(current["local_changed"] and current["unsent"])
+        self.assertFalse(current["content_verified"])
+
+    def test_local_only_partial_recovery_with_two_other_writers(self):
+        for name in ("game.srm", "second.srm"):
+            self.put("b", name, b"old")
+        initial = self.sync("b")
+        download = prepare(self.root, "a")
+        self.kill_worker(self.paused("a", "apply", "local_file"))
+        self.assertEqual(self.head()["snapshot"]["transaction"], initial)
+        self.assertIsNone(self.head()["pending"])
+        self.put("b", "game.srm", b"middle")
+        self.sync("b")
+        self.kill_worker(self.paused("a", "recover", "before_local_clear"))
+        self.assertEqual(self.baseline("a")["transaction"], initial)
+        self.sync("c")
+        self.put("c", "game.srm", b"new c")
+        latest = self.sync("c")
+        self.recover("a", download, "resync_required")
+        self.assertEqual((self.files("a") / "game.srm").read_bytes(), b"old")
+        self.assertEqual(self.head()["snapshot"]["transaction"], latest)
+        self.assertTrue(game_status(self.root, "a", verify=True)["resync_required"])
+        self.assertFalse(game_status(self.root, "a", verify=True)["synced"])
+        self.recover("a", download, "historical_complete")
+        self.assertEqual(self.baseline("a")["transaction"], initial)
+        self.assert_complete("a", self.sync("a"), {"game.srm": b"new c", "second.srm": b"old"})
+        self.assertTrue(game_status(self.root, "a", verify=True)["synced"])
+
+    def test_explicit_local_and_remote_choices_keep_history_and_allow_game(self):
+        origin, ids = self.make_conflicts("one.srm", "two.srm")
+        deferred = {"kind": "resolve", "id": ids["one.srm"], "choice": "defer"}
+        self.assertEqual(self.action("b", deferred), "deferred")
+        self.assertEqual(set(indexed(self.device("b"))["conflicts"]), set(ids.values()))
+        for filename, choice in (("one.srm", "local"), ("two.srm", "remote")):
+            request = {"kind": "resolve", "id": ids[filename], "choice": choice}
+            operation = self.action("b", request)
+            self.assertEqual(advance(self.root, "b", RCLONE), "ok")
+            content = f"{choice} {filename}".encode()
+            self.assertEqual((self.files("b") / filename).read_bytes(), content)
+            self.assertEqual(self.archive("b", operation, f"remote {filename}".encode()),
+                             f"remote {filename}".encode())
+            self.assertEqual(self.archive("b", origin, f"local {filename}".encode()),
+                             f"local {filename}".encode())
+            history = {item["id"]: item for item in conflict_history(self.device("b"))}
+            self.assertEqual(history[ids[filename]]["resolved_by"], operation)
+            self.assertEqual(history[ids[filename]]["adopted"], choice)
+            if filename == "one.srm":
+                with self.assertRaisesRegex(SyncError, "unresolved_conflict"):
+                    with game_session(self.root, "b"):
+                        self.fail("別の未解決競合が残っています")
+        with game_session(self.root, "b"):
+            self.assertEqual((self.files("b") / "one.srm").read_bytes(), b"local one.srm")
+        self.assertEqual(indexed(self.device("b"))["conflicts"], {})
+
+    def test_resolution_requires_reconfirmation_and_survives_interruption(self):
+        _, ids = self.make_conflicts("game.srm")
+        request = {"kind": "resolve", "id": ids["game.srm"], "choice": "local"}
+        preview = prepare(self.root, "b", request=request)
+        self.put("a", "game.srm", b"new share")
+        self.sync("a")
+        with self.assertRaisesRegex(SyncError, "reconfirmation_required"):
+            prepare(self.root, "b", request=request, confirm=preview["confirmation"])
+        operation = self.action("b", request)
+        self.kill_worker(self.paused("b", "apply", "after_cloud"))
+        self.assertIn(ids["game.srm"], indexed(self.device("b"))["conflicts"])
+        self.recover("b", operation)
+        self.assert_complete("b", operation, {"game.srm": b"local game.srm"})
+        self.assertEqual(self.archive("b", operation, b"new share"), b"new share")
+        self.assertEqual(indexed(self.device("b"))["conflicts"], {})
+
+    def test_resolution_confirmed_plan_can_go_stale_and_index_commit_recovers(self):
+        _, ids = self.make_conflicts("game.srm")
+        key = ids["game.srm"]
+        request = {"kind": "resolve", "id": key, "choice": "local"}
+        stale = self.action("b", request)
+        self.put("a", "game.srm", b"next")
+        self.sync("a")
+        self.assertEqual(advance(self.root, "b", RCLONE), "reconfirmation_required")
+        self.assertEqual(self.journal("b", stale)["phase"], "stale")
+        self.assertIn(key, indexed(self.device("b"))["conflicts"])
+        operation = self.action("b", request)
+        self.kill_worker(self.paused("b", "apply", "before_local_clear"))
+        result = subprocess.run(self.command("b", "conflicts"), capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(item["id"], item["state"]) for item in json.loads(result.stdout)],
+                         [(key, "resolving")])
+        with self.assertRaisesRegex(SyncError, "recovery_required"):
+            with game_session(self.root, "b"):
+                self.fail("保留解除前に起動しました")
+        self.recover("b", operation)
+        self.assertEqual(indexed(self.device("b"))["conflicts"], {})
+        self.assertEqual(len([item for item in conflict_history(self.device("b"))
+                              if item["id"] == key and item["state"] == "resolved"]), 1)
+
+    def test_restore_is_new_generation_and_archives_current_on_restart(self):
+        self.put("a", "game.srm", b"old")
+        self.sync("a")
+        self.put("a", "game.srm", b"current")
+        origin = self.sync("a")
+        request = {"kind": "restore", "origin": origin, "name": "game.srm", "sha256": digest(b"old")}
+        operation = self.action("a", request)
+        self.kill_worker(self.paused("a", "apply", "after_cloud"))
+        self.assertEqual((self.files("a") / "game.srm").read_bytes(), b"current")
+        self.assertEqual(self.archive("a", operation, b"current"), b"current")
+        self.recover("a", operation)
+        self.assert_complete("a", operation, {"game.srm": b"old"})
+        self.assertEqual(self.head()["snapshot"]["generation"], 3)
+
+    def test_capacity_areas_stop_before_formal_writes(self):
+        for area in ("local", "work", "shared", "evidence"):
+            with self.subTest(area=area):
+                self.put("a", "game.srm", area.encode())
+                operation = prepare(self.root, "a")
+                before = self.head()
+                baseline = self.baseline("a")
+                with self.assertRaisesRegex(SyncError, "capacity_" + area):
+                    advance(self.root, "a", RCLONE, capacity_limits={area: 1})
+                self.assertEqual(self.head(), before)
+                self.assertEqual(self.baseline("a"), baseline)
+                self.assertEqual((self.files("a") / "game.srm").read_bytes(), area.encode())
+                self.assertFalse((self.root / "evidence" / operation).exists())
+                self.recover("a", operation)
+                self.assertTrue(self.journal("a", operation)["capacity"]["free_by_filesystem"])
+
+    def test_independent_evidence_survives_owner_loss_and_detects_damage(self):
+        self.put("a", "game.srm", b"old")
+        self.sync("a")
+        self.put("a", "game.srm", b"new")
+        operation = prepare(self.root, "a")
+        self.kill_worker(self.paused("a", "apply", "after_cloud"))
+        shutil.rmtree(self.device("a"))
+        held = self.head()
+        self.assertEqual(inspect_handoff(self.root)["operation"], operation)
+        folder = self.root / "evidence" / operation
+        obj = folder / "objects" / digest(b"old")
+        self.assertEqual(obj.read_bytes(), b"old")
+        obj.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(SyncError, "content_changed"):
+            inspect_handoff(self.root)
+        obj.unlink()
+        with self.assertRaises(FileNotFoundError):
+            inspect_handoff(self.root)
+        self.assertEqual(self.head(), held)
+        self.assertEqual(self.baseline("b")["generation"], 0)
 
 
 if __name__ == "__main__":
