@@ -73,6 +73,19 @@ def manifest(data):
     return {name: sha256(content).digest() for name, content in data.items()}
 
 
+def choose_version(left, right, old):
+    """欠落を伝播させず、両側の編集では共有版を原名に維持する。"""
+    if left == right:
+        return (left if left is not None else old), False
+    if left is None or right is None:
+        return (right if left is None else left), False
+    if left == old:
+        return right, False
+    if right == old:
+        return left, False
+    return right, True
+
+
 class FakeDrive:
     """同一プロセス内の一括公開。障害は公開前に注入する。"""
 
@@ -125,19 +138,11 @@ def sync(device, drive, scope, *, online=True):
         restored = 0
         for name in sorted(local.keys() | remote.keys() | baseline.keys()):
             left, right, old = local.get(name), remote.get(name), baseline.get(name)
-            if left == right:
-                chosen = left if left is not None else old
-            elif left is None or right is None:
-                chosen = right if left is None else left
-            elif left == old:
-                chosen = right
-            elif right == old:
-                chosen = left
-            else:
-                # 競合版をエミュレーターの探索範囲外に置き、共有側の原名を維持する。
+            chosen, conflict = choose_version(left, right, old)
+            if conflict:
+                # 競合版をエミュレーターの探索範囲外に置く。
                 key = (scope, name, sha256(left).digest(), sha256(right).digest())
                 conflicts[key] = {"local": left, "remote": right}
-                chosen = right
             if chosen is not None:
                 merged[name] = chosen
                 restored += old is not None and (left is None or right is None)
