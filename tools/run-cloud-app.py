@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 from tempfile import mkdtemp
 
-from cloud_app import demo_app
+from cloud_app import demo_app, reopen_app
 from cloud_sync import SyncError
-from sync_lab_storage import require
+from sync_lab_storage import lock, require
 
 
 def request_fields(payload):
@@ -20,7 +20,7 @@ def request_fields(payload):
                "start": {"scope", "mode"}, "stop": set()}
     require(action in schemas, "invalid_request")
     fields = set(payload) - {"action"}
-    optional = {"selection", "token"} if action == "start" else set()
+    optional = {"selection", "token", "transaction"} if action == "start" else set()
     require(schemas[action] <= fields <= schemas[action] | optional, "invalid_request")
     if "scope" in payload:
         require(isinstance(payload["scope"], str) and re.fullmatch(r"[0-9a-f]{64}", payload["scope"]),
@@ -31,6 +31,9 @@ def request_fields(payload):
         require(isinstance(payload["id"], str) and re.fullmatch(r"[0-9a-f]{64}", payload["id"]),
                 "invalid_request")
     if action == "start":
+        if "transaction" in payload:
+            require(payload["mode"] == "recover" and isinstance(payload["transaction"], str)
+                    and re.fullmatch(r"[0-9a-f]{32}", payload["transaction"]), "invalid_request")
         require(isinstance(payload["mode"], str) and payload["mode"] in {"sync", "recover", "resolve", "restore"},
                 "invalid_request")
         if payload["mode"] in {"resolve", "restore"}:
@@ -116,7 +119,7 @@ def handler_for(app, page):
                     result = app.preview_action(scope, request["selection"])
                 elif action == "start":
                     result = app.start(scope, request["mode"], request=request.get("selection"),
-                                       token=request.get("token"))
+                                       token=request.get("token"), transaction_id=request.get("transaction"))
                 elif action == "stop":
                     result = app.request_stop()
                 else:
@@ -131,25 +134,41 @@ def handler_for(app, page):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rclone", required=True, type=Path)
+    parser.add_argument("--resume", type=Path, help="識別済みの隔離ホスト領域を開く")
+    parser.add_argument("--device", default="host-demo")
+    parser.add_argument("--group", default="dummy-group")
+    parser.add_argument("--model", default="rg35xxh")
     parser.add_argument("--port", default=3000, type=int)
     parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
     page = (Path(__file__).resolve().parent.parent / "preview" / "index.html").read_bytes()
-    root = Path(mkdtemp(prefix="cs-"))
-    app = demo_app(root, args.rclone.resolve(strict=True))
-    with ThreadingHTTPServer((args.bind, args.port), handler_for(app, page)) as server:
-        print(f"Cloud Sync host: {server.server_port}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            stopped = app.shutdown(5)
-            print(f"Cloud Sync 保全先: {root}", file=sys.stderr, flush=True)
-            if not stopped:
-                print("Cloud Sync: ワーカーの終了未確認。ゲートと未完了資料を維持します。",
-                      file=sys.stderr, flush=True)
-                return 2
+    root = args.resume if args.resume else Path(mkdtemp(prefix="cs-"))
+    rclone = args.rclone.resolve(strict=True)
+    try:
+        if args.resume:
+            app = None
+        else:
+            require((args.device, args.model, args.group) == ("host-demo", "rg35xxh", "dummy-group"),
+                    "invalid_host_workspace")
+            app = demo_app(root, rclone, host_managed=True)
+        with lock(root / "host.gate"):
+            if app is None:
+                app = reopen_app(root, rclone, device=args.device, model=args.model, group=args.group)
+            with ThreadingHTTPServer((args.bind, args.port), handler_for(app, page)) as server:
+                print(f"Cloud Sync host: {server.server_port}", flush=True)
+                print(f"Cloud Sync 保全先: {root}", file=sys.stderr, flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    if not app.shutdown(5):
+                        print("Cloud Sync: ワーカーの終了未確認。ゲートと未完了資料を維持します。",
+                              file=sys.stderr, flush=True)
+                        return 2
+    except (SyncError, OSError) as error:
+        print(f"Cloud Sync: {error}", file=sys.stderr)
+        return 2
     return 0
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import threading
 
 from cloud_adapters import LabStorage, MockDrive, SharedAdapter, StorageAdapter
 from cloud_sync import KINDS, SyncError, check_id
-from sync_lab import advance, create_lab, device_path, guard_pending, prepare, register
+from sync_lab import advance, checked_root, create_lab, device_path, prepare, register
 from sync_lab_actions import find_archive, indexed
 from sync_lab_game import game_status
 from sync_lab_storage import canonical, digest, inventory, lock, read, require, save, write_tree
@@ -38,7 +38,7 @@ class Scope:
 
 class CloudApp:
     def __init__(self, root, rclone, scopes, *, device="host-demo", model="rg35xxh", group="dummy-group",
-                 storage_factory=LabStorage, shared_factory=MockDrive):
+                 storage_factory=LabStorage, shared_factory=MockDrive, reopen=False, host_managed=False):
         for value in (device, model, group):
             check_id(value)
         self.root, self.rclone = root, rclone
@@ -47,6 +47,7 @@ class CloudApp:
         require(len({key[:20] for key in self.scopes}) == len(self.scopes), "scope_path_collision")
         self.profile_path = root / "profile"
         if not self.profile_path.exists():
+            require(not reopen, "profile_invalid")
             require(not any(root.glob("s-*")), "profile_invalid")
             save(self.profile_path, {"device": device, "model": model, "group": group, "enabled": []})
         self.profile()
@@ -56,10 +57,16 @@ class CloudApp:
             # 短いパスは bisync の一覧ファイル名の上限を避けるため。
             location = self.location(key)
             if not location.exists():
+                require(not reopen, "host_scope_missing")
                 create_lab(location)
-                register(location, device, scope={**asdict(scope), "id": key, "group": group})
+                register(location, device, scope={**asdict(scope), "id": key, "group": group,
+                                                  "host_managed": host_managed})
             stored = read(device_path(location, device) / "scope")
-            require(stored["id"] == key and stored["group"] == group, "scope_identity_changed")
+            require(isinstance(stored, dict) and stored.get("id") == key and stored.get("group") == group,
+                    "scope_identity_changed")
+            if reopen:
+                require(stored.get("host_managed") is True, "invalid_host_workspace")
+                require(read(location / "mock-root") == f"mock:{group}:{key}", "drive_root_changed")
             self.adapters[key] = shared_factory(location, group, key)
             self.storages[key] = storage_factory(location, device)
         self.online = False
@@ -130,7 +137,8 @@ class CloudApp:
         self.request_stop()
         if self.worker:
             self.worker.join(seconds)
-        return self.worker is None or not self.worker.is_alive()
+        return (self.worker is None or not self.worker.is_alive()) and (
+            self.job is None or self.job["result"] != "transfer_unconfirmed")
 
     def state(self):
         with self.lock:
@@ -149,6 +157,13 @@ class CloudApp:
                         conflicts = list(indexed(device)["conflicts"].values())
                     except (SyncError, OSError):
                         status, conflicts = {}, []
+                        try:
+                            intent = read(device / "start")
+                            status["pending_operation"] = (read(device / "pending")
+                                                           or (intent["record"]["id"] if intent else None))
+                            status["recovery"] = bool(status["pending_operation"] or read(device / "transfer"))
+                        except (SyncError, OSError, KeyError, TypeError):
+                            status["recovery"] = True
                     status.update(error=str(error), shared_unconfirmed=True)
                 rows.append({**asdict(scope), "id": key, "allowed": self.allowed(scope), "enabled": self.enabled(key),
                              "status": status, "conflicts": conflicts})
@@ -215,7 +230,7 @@ class CloudApp:
             self.authorize(key)
             location = self.location(key)
             result = prepare(location, self.device, online=self.online, request=request,
-                             transport=self.adapters[key])
+                             transport=self.adapters[key], authorize=lambda: self.authorize(key))
             if not isinstance(result, dict):
                 return result
             device = device_path(location, self.device)
@@ -228,11 +243,13 @@ class CloudApp:
                     "current_remote_size": self.adapters[key].object_source(result["current_remote"]).stat().st_size
                     if result["current_remote"] else None}
 
-    def start(self, key, mode, *, request=None, token=None):
+    def start(self, key, mode, *, request=None, token=None, transaction_id=None):
         with self.lock:
             self.idle()
             require(mode in {"sync", "recover", "resolve", "restore"}, "invalid_action")
             location = self.location(key)
+            device = device_path(location, self.device)
+            require(read(device / "transfer") is None, "transfer_unconfirmed")
             if mode != "recover":
                 self.authorize(key)
             require(mode not in {"resolve", "restore"} or (
@@ -268,23 +285,28 @@ class CloudApp:
                         operation = None
                     elif request is not None:
                         operation = prepare(location, self.device, request=request, confirm=token,
-                                            transport=adapter, checkpoint=mark)
+                                            transport=adapter, checkpoint=mark,
+                                            authorize=lambda: self.authorize(key))
                     else:
-                        operation = prepare(location, self.device, transport=adapter, checkpoint=mark)
+                        operation = prepare(location, self.device, transport=adapter, checkpoint=mark,
+                                            authorize=lambda: self.authorize(key))
                     result = operation
                     if mode == "recover" or isinstance(operation, str) and len(operation) == 32:
                         result = advance(location, self.device, self.rclone, recover=mode == "recover",
                                          transport=adapter, checkpoint=mark, storage=self.storages[key],
-                                         authorize=(lambda: self.authorize(key)) if mode != "recover" else None,
+                                         authorize=lambda: self.authorize(key), transaction_id=transaction_id,
                                          cancel=self.cancel, transfer_observer=transfer)
                 except (SyncError, OSError) as error:
                     result = str(error) if isinstance(error, SyncError) else "filesystem_error"
-                    if result in {"interrupted", "transfer_stopped"}:
+                    if result in {"interrupted", "transfer_stopped", "transfer_unconfirmed"}:
                         try:
-                            device = device_path(location, self.device)
-                            with lock(device / "gate"):
-                                pending = guard_pending(device) is not None
+                            with lock(device / "gate"), lock(location / "cloud" / "gate"):
+                                require(read(device / "transfer") is None
+                                        and read(location / "cloud" / "transfer") is None, "transfer_unconfirmed")
+                                pending = bool(read(device / "pending") or read(device / "start"))
                         except (SyncError, OSError):
+                            if result == "transfer_stopped":
+                                result = "transfer_unconfirmed"
                             pending = True
                         stop_state = "recovery_wait" if pending else "stopped"
                 finally:
@@ -301,13 +323,13 @@ class CloudApp:
         return self.storages[key].areas()
 
 
-def demo_app(root: Path, rclone: Path):
+def demo_app(root: Path, rclone: Path, *, host_managed=False):
     title = "星を巡る長い旅の記憶と帰還の物語　架空ゲーム完全版"
     scopes = [Scope("snes", "snes9x", kind, "dummy-game", "dummy-format-v1", title, True)
               for kind in ("save", "rom", "state", "settings", "metadata")]
     scopes += [Scope("snes", "snes9x", "save", "dummy-game", "dummy-format-v2", title, True),
                Scope("snes", "snes9x", "save", "dummy-moon", "dummy-format-v1", "月面の架空探検", True)]
-    app = CloudApp(root, rclone, scopes)
+    app = CloudApp(root, rclone, scopes, host_managed=host_managed)
     key = scopes[0].id
     location = app.location(key)
     register(location, "dummy-peer", scope=asdict(scopes[0]))
@@ -315,4 +337,27 @@ def demo_app(root: Path, rclone: Path):
     prepare(location, "dummy-peer")
     advance(location, "dummy-peer", rclone)
     write_tree(location / "devices" / app.device / "files", "game.srm", b"dummy local save")
+    if host_managed:
+        (root / "host.gate").touch(exist_ok=False)
+        save(root / "HOST", {"version": 1, "device": app.device, "model": app.model,
+                             "group": app.group, "scopes": [asdict(scope) for scope in scopes]})
     return app
+
+
+def reopen_app(root, rclone, *, device="host-demo", model="rg35xxh", group="dummy-group"):
+    root = checked_root(root)
+    identity = read(root / "HOST")
+    require(isinstance(identity, dict) and identity.get("version") == 1
+            and (identity.get("device"), identity.get("model"), identity.get("group"))
+            == (device, model, group), "invalid_host_workspace")
+    entries = identity.get("scopes")
+    require(isinstance(entries, list) and bool(entries), "invalid_host_workspace")
+    try:
+        scopes = [Scope(**entry) for entry in entries]
+    except (TypeError, ValueError) as error:
+        raise SyncError("invalid_host_workspace") from error
+    keys = {scope.id[:20] for scope in scopes}
+    require(len(keys) == len(scopes)
+            and {path.name for path in root.glob("s-*")} == {"s-" + key for key in keys},
+            "invalid_host_workspace")
+    return CloudApp(root, rclone, scopes, device=device, model=model, group=group, reopen=True)

@@ -25,10 +25,17 @@ def set_enabled(root, name, enabled):
 def status_locked(device, online, *, verify=False, transport=None):
     game = read(device / "game")
     baseline = read(device / "baseline")
+    operation = None
     try:
-        recovery = guard_pending(device) is not None
+        operation = guard_pending(device)
+        recovery = operation is not None
     except (SyncError, OSError):
         recovery = True
+        try:
+            start = read(device / "start")
+            operation = read(device / "pending") or (start["record"]["id"] if start else None)
+        except (SyncError, OSError, KeyError, TypeError):
+            pass
     outcome = indexed(device)
     last = outcome["last"]
     if not recovery and last:
@@ -54,7 +61,7 @@ def status_locked(device, online, *, verify=False, transport=None):
     conflicts = sorted(outcome["conflicts"])
     unsent = game["unsent"] or changed
     return {"initial_unsynced": last is None, "last_success": last, "local_changed": changed,
-            "content_verified": verify, "recovery": recovery, "unsettled": not game["settled"],
+            "content_verified": verify, "recovery": recovery, "pending_operation": operation, "unsettled": not game["settled"],
             "unsent": unsent, "conflicts": conflicts, "offline": not online,
             "shared_unconfirmed": cloud_snapshot is None, "resync_required": resync,
             "synced": bool(last and verify and online and not (

@@ -13,11 +13,12 @@ from sync_lab_actions import (
 )
 from sync_lab_safety import capacity_plan, checked_areas, evidence_record
 from cloud_shared import LocalShared, listed_head
+from sync_transfer import run_supervised
 from sync_lab_storage import (
     check_file, copy_tree, directory, flush_dir, inventory, lock, new_dir, read, require, save,
 )
 
-SCHEMA = 4
+SCHEMA = 5
 EMPTY = {"generation": 0, "transaction": None, "files": {}}
 TERMINAL = {"complete", "stale", "deferred"}
 PHASES = (
@@ -44,6 +45,7 @@ def create_lab(root):
     new_dir(cloud / "generations")
     new_dir(cloud / "objects")
     (cloud / "gate").touch()
+    save(cloud / "transfer", None)
     save(cloud / "head", {"snapshot": EMPTY, "pending": None})
 
 
@@ -70,6 +72,7 @@ def register(root, name, *, scope=None):
     save(device / "scope", scope or {"id": "dummy-scope", "core": "dummy-core", "kind": "save"})
     save(device / "outcome", {"last": None, "conflicts": {}, "inventory": {}, "resync": False})
     save(device / "pending", None)
+    save(device / "transfer", None)
     save(device / "start", None)
     write_guard(device, None)
     save(device / "policy", {"enabled": True})
@@ -108,6 +111,7 @@ def read_guard(device):
 
 
 def guard_pending(device):
+    require(read(device / "transfer") is None, "transfer_unconfirmed")
     guard = read_guard(device)
     pending = read(device / "pending")
     require(not read(device / "start"), "start_recovery_required")
@@ -232,16 +236,22 @@ def finish_start(device, cloud, intent, checkpoint, transaction_id=None, shared=
     return folder, record
 
 
-def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None, confirm=None, transport=None):
+def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None, confirm=None, transport=None, authorize=None):
     if not online:
         return "offline"
     device = device_path(root, name)
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate"), lock(cloud / "gate"):
+        require(read(cloud / "transfer") is None, "transfer_unconfirmed")
         if not read(device / "policy")["enabled"]:
             return "disabled"
         require(read(device / "game")["settled"], "save_unsettled")
         require(guard_pending(device) is None, "recovery_required")
+        scope = read(device / "scope")
+        approval_required = bool(authorize or scope.get("host_managed"))
+        if approval_required:
+            require(authorize is not None, "approval_required")
+            authorize()
         adapter = transport or LocalShared(cloud)
         head = listed_head(adapter)
         require(head["pending"] is None, "cloud_recovery_required")
@@ -274,7 +284,7 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None,
         record = {"id": operation, "schema": SCHEMA, "phase": "preflight",
                   "mode": "initial" if baseline == EMPTY else "normal",
                   "head": shared, "baseline_before": baseline, "before": before, "action": action,
-                  "scope": read(device / "scope"), "observed_at": datetime.now(timezone.utc).isoformat(),
+                  "scope": scope, "approval_required": approval_required, "observed_at": datetime.now(timezone.utc).isoformat(),
                   "error": None, "finalized": False}
         intent = {"record": record, "sealed": False}
         save(device / "start", intent, hook=lambda step: checkpoint("start_intent_" + step))
@@ -358,30 +368,22 @@ def stage(device, cloud, shared, transaction, record, rclone, limit, checkpoint,
         copy_tree(origin, name, source, content)
         checkpoint("stage_file")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
-    with subprocess.Popen(
-        [str(rclone.resolve(strict=True)), "--config", str(config), "--cache-dir",
-         str(folder / "cache"), "bisync", str(left), str(right), "--workdir",
-         str(work), "--compare", "size,checksum", "--resync"],
-        env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
-    ) as process:
-        if transfer_observer:
-            transfer_observer(process.pid)
-        try:
-            if cancel is not None:
-                while process.poll() is None:
-                    if cancel.wait(0.05):
-                        process.terminate()
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            # flock は子の終了が確認されるまで維持する。
-                            process.wait()
-                        raise SyncError("transfer_stopped")
-            require(process.wait() == 0, "bisync_failed")
-        finally:
+    command = [str(rclone.resolve(strict=True)), "--config", str(config), "--cache-dir",
+               str(folder / "cache"), "bisync", str(left), str(right), "--workdir",
+               str(work), "--compare", "size,checksum", "--resync"]
+    if cancel is not None:
+        run_supervised(command, env=env, folder=folder, pass_fds=pass_fds, fence=device / "transfer",
+                       shared_fence=cloud / "transfer", operation=transaction.name, cancel=cancel, observer=transfer_observer)
+    else:
+        with subprocess.Popen(command, env=env, cwd=folder, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, pass_fds=pass_fds) as process:
             if transfer_observer:
-                transfer_observer(None)
+                transfer_observer(process.pid)
+            try:
+                require(process.wait() == 0, "bisync_failed")
+            finally:
+                if transfer_observer:
+                    transfer_observer(None)
     require(inventory(left) == inventory(right) == delta, "stage_integrity")
     checkpoint("stage_verified")
     return folder / "left", total
@@ -440,6 +442,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate") as device_fd, lock(cloud / "gate") as cloud_fd:
         checked_areas(device, cloud, storage)
+        require(read(device / "transfer") is None and read(cloud / "transfer") is None, "transfer_unconfirmed")
         require(read(device / "game")["settled"], "save_unsettled")
         shared = transport or LocalShared(cloud)
         listed_head(shared)
@@ -517,7 +520,14 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
     if shared_changed and current_phase != "complete":
         require(already_published or before_publication and head["snapshot"] == record["head"],
                 "cloud_state_unknown")
+    def authorize_new_work():
+        if record.get("approval_required") or record["scope"].get("host_managed"):
+            require(authorize is not None, "approval_required")
+        if authorize:
+            authorize()
+
     if before_publication and not already_published:
+        authorize_new_work()
         action = record.get("action")
         if action:
             require(action_details(device, action["request"], record["head"], record["baseline_before"],
@@ -538,9 +548,8 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         protected = shared.preserve(device, transaction, record, expected, checkpoint)
         phase(transaction, record, "staged", staged_bytes=staged, evidence_bytes=protected)
         shared.begin_transfer(record, expected != record["head"])
-        if authorize:
-            authorize()
-        copied = publish_cloud(shared, transaction, record, stage_root, checkpoint, authorize)
+        authorize_new_work()
+        copied = publish_cloud(shared, transaction, record, stage_root, checkpoint, authorize_new_work)
         phase(transaction, record, "cloud_published", shared_bytes=copied)
     shared.verify_snapshot(expected)
     require(shared.evidence(record["id"], expected)
@@ -554,6 +563,8 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
             phase(transaction, record, "cloud_published")
             allowed_local(device, record, published=True)
             existing = inventory(device / "files")
+            if not shared_changed and existing == record["before"]["local"] and existing != expected["files"]:
+                authorize_new_work()
             copied = 0
             for name, content in expected["files"].items():
                 if existing.get(name) != content:
@@ -581,15 +592,18 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
     return "ok" if expected == latest else "resync_required"
 
 
-def defer_before_publication(root, name):
+def defer_before_publication(root, name, *, transport=None):
     """ゲームの起動枠を返す。公開済みまたは不明な操作は明示復旧に残す。"""
     device = device_path(root, name)
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate"), lock(cloud / "gate"):
+        require(read(cloud / "transfer") is None, "transfer_unconfirmed")
         transaction, record = journals(device)
         if transaction is None:
             return "idle"
-        head = cloud_head(cloud)
+        shared = transport or LocalShared(cloud)
+        head = listed_head(shared)
+        shared.verify_snapshot(head["snapshot"])
         require(record["phase"] in {"preflight", "planned", "archived", "staged"}
                 and head["pending"] != transaction.name
                 and head["snapshot"]["transaction"] != transaction.name

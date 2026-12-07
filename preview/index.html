@@ -49,6 +49,8 @@ const messages = {
   profile_identity_changed:'端末または共有グループが変更されました', compatibility_changed:'互換性情報が変更されました',
   compatibility_unverified:'互換性が確認できません', storage_layout_mismatch:'保存先と容量情報が一致しません',
   storage_unavailable:'保存領域を使用できません', transfer_stopped:'転送の停止を確認しました',
+  approval_required:'互換性の承認が必要です。処理を保留しました',
+  transfer_unconfirmed:'転送の停止を確認できません。新規操作を停止しました',
   already_finished:'処理は終了しています', no_transaction:'復旧する処理はありません',
   unknown_archive:'指定された退避版が見つかりません', archive_not_committed:'退避版は確定していません',
   content_changed:'ファイルの内容が変わりました。照合をやり直してください',
@@ -122,8 +124,8 @@ function stateText(row) {
   if (s.resync_required) return '再同期が必要';
   return data.online?'前回同期を完了':'共有世代は未確認';
 }
-async function start(id, mode, selection, token) {
-  const job = await post('start',{scope:id,mode,selection,token});
+async function start(id, mode, selection, token, transaction) {
+  const job = await post('start',{scope:id,mode,selection,token,transaction});
   data.job=job;
   go('progress',{id});
   if (!job.running) await refresh();
@@ -152,7 +154,7 @@ function draw() {
     if (!selected.length) flags.push('初回未同期');
     else for (const row of selected) flags.push(stateText(row));
     if(selected.some(row=>row.status.unsent)) flags.push('未送信あり');
-    if(selected.some(row=>row.status.recovery)) flags.push('復旧待ち');
+    if(data.scopes.some(row=>row.status.recovery)) flags.push('復旧待ち');
     element('strong',[...new Set(flags)].join(' ／ '),summary);
     element('small','最終成功　'+(last?new Date(last).toLocaleString('ja-JP'):'未記録'),summary);
     button('今すぐ同期',()=>go('sync'),'手動');
@@ -169,9 +171,9 @@ function draw() {
   } else if (view.name==='sync' || view.name==='recovery' || view.name==='restore') {
     const key=view.name;
     pick({sync:'今すぐ同期',recovery:'エラー・復旧',restore:'旧版復元'}[key],
-      key==='sync'?rows():data.scopes,async row=>{
+      key==='sync'?rows():key==='recovery'?data.scopes.filter(row=>row.status.pending_operation):data.scopes,async row=>{
         if(key==='sync') go('sync-confirm',{id:row.id});
-        if(key==='recovery') go('recover-confirm',{id:row.id});
+        if(key==='recovery') go('recover-confirm',{id:row.id,operation:row.status.pending_operation});
         if(key==='restore') go('archives',{id:row.id,items:await post('archives',{scope:row.id})});
       });
   } else if (view.name==='sync-confirm' || view.name==='recover-confirm') {
@@ -179,7 +181,8 @@ function draw() {
     element('h1',recovery?'復旧の確認':'同期前確認');
     element('p',scope(view.id)?.title || 'ゲーム情報未取得');
     element('p',recovery?'公開済みの世代と保全資料を照合します。':'対象の差分を照合し、上書き前に旧版を保全します。');
-    button(recovery?'照合して復旧':'同期を開始',()=>start(view.id,recovery?'recover':'sync'));
+    if(recovery) element('p','処理ID '+view.operation);
+    button(recovery?'照合して復旧':'同期を開始',()=>start(view.id,recovery?'recover':'sync',undefined,undefined,view.operation));
   } else if (view.name==='progress') {
     const job=data.job;
     element('h1',job?.running?'同期処理中':'同期結果');

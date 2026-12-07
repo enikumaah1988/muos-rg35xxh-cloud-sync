@@ -28,3 +28,10 @@ SDL_VIDEODRIVER=dummy python tools/probe-cloud-native.py --font "$FONT" --rclone
 SDL2 + SDL_ttf をARM側の候補とする。ホスト試験のフォント経路は Pillow/FreeType。実機SDK、SDL2/SDL_ttf、FreeType、入力ドライバー、描画バックエンド、ABI、フォントを確認してから正式実装で採用する。依存ライブラリ・フォントは同梱しない。[Pillowのライセンス原文](https://github.com/python-pillow/Pillow/blob/main/LICENSE) · [FreeTypeのライセンス原文](https://freetype.org/license.html) · [SDL_ttfのライセンス原文](https://github.com/libsdl-org/SDL_ttf/blob/main/LICENSE.txt)
 
 ホストWeb試作の終了時は中断要求とともに最大5秒ワーカーを待つ。終了が未確認なら失敗で終了し、架空試験領域を保持する。子プロセスが持つゲートと永続保留が解除されるまで他の処理が進まない。終了確認済みでも、保全先は表示した上で保持する。[実機検証の手順](../../docs/device-validation.md)
+
+
+## 保全領域を開き直す
+
+`python tools/run-cloud-app.py --resume <停止時の保全先> --rclone "$RCLONE"` で、識別済みの形式v5ホスト試験領域を再度開く。端末・機種・グループが同一であることを確認し、復旧確認画面に表示された元の処理IDを用いる。識別のない旧領域、設定欠損、別端末・グループは自動移行しない。
+
+展開物では、このREADMEから [実機検証計画](../../docs/device-validation.md)・[同期設計](../../docs/cloud-sync-design.md)・[安全契約と試験](../../docs/sync-quality-review.md) を参照できる。SDL2のホスト検証はウィンドウとソフトウェアサーフェス、Pillow/FreeTypeの日本語描画、投入したSDLイベントを使用する。ARM向けSDL_ttf・画面デバイス・物理ボタン・標準メニュー復帰は未検証。

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 
-from cloud_app import CloudApp, Scope, demo_app
+from cloud_app import CloudApp, Scope, demo_app, reopen_app
 from cloud_sync import SyncError
 from sync_lab import advance, cloud_head, create_lab, prepare, register
 from sync_lab_actions import conflict_history, indexed
@@ -103,9 +103,13 @@ class AppTests(unittest.TestCase):
             app.start(first, "sync")
         app.start(first, "recover")
         app.worker.join(timeout=15)
-        self.assertEqual(app.job["result"], "ok")
+        self.assertEqual(app.job["result"], "scope_disabled")
+        self.assertEqual(cloud_head(location / "cloud")["snapshot"]["generation"], 0)
         self.assertFalse(app.enabled(first))
         app.toggle(first)
+        app.start(first, "recover")
+        app.worker.join(timeout=15)
+        self.assertEqual(app.job["result"], "ok")
         self.assertTrue(app.enabled(first))
         for key in (second, rom):
             self.assertEqual(cloud_head(app.location(key) / "cloud")["snapshot"]["files"], {})
@@ -223,6 +227,10 @@ class AppTests(unittest.TestCase):
         subprocess.run([sys.executable, tools / "prepare-cloud-package.py", output], check=True)
         self.assertTrue((output / "preview" / "index.html").is_file())
         self.assertTrue((output / "tools" / "run-cloud-app.py").is_file())
+        self.assertTrue((output / "tools" / "sync_transfer.py").is_file())
+        self.assertTrue((output / "docs" / "device-validation.md").is_file())
+        self.assertIn("(docs/device-validation.md)", (output / "README.md").read_text())
+        self.assertIn("(../README.md)", (output / "docs" / "cloud-sync-design.md").read_text())
         result = subprocess.run([output / "mux_launch.sh", output], capture_output=True, text=True)
         self.assertEqual(result.returncode, 69)
         self.assertIn("実機ランタイム未検証", result.stderr)
@@ -265,11 +273,83 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.job["result"], "compatibility_unverified")
         self.assertEqual(cloud_head(root / "cloud")["snapshot"]["generation"], 0)
         self.assertTrue(game_status(root, app.device, online=False)["recovery"])
+        device = root / "devices" / app.device
+        operation = read(device / "pending")
+        baseline = read(device / "baseline")
+        held = (root / "evidence" / operation / "manifest").read_bytes()
         adapter.store_manifest = store_manifest
-        app.start(key, "recover")
+        app.start(key, "recover", transaction_id=operation)
+        app.worker.join(timeout=15)
+        # ジャーナルに計画があっても、未公開の処理には現在の承認が必要。
+        self.assertEqual(app.job["result"], "compatibility_unverified")
+        self.assertEqual(cloud_head(root / "cloud")["snapshot"]["generation"], 0)
+        self.assertEqual(read(device / "pending"), operation)
+        self.assertEqual(read(device / "baseline"), baseline)
+        self.assertEqual((device / "files" / "game.srm").read_bytes(), b"dummy")
+        self.assertEqual((root / "evidence" / operation / "manifest").read_bytes(), held)
+        with self.assertRaisesRegex(SyncError, "approval_required"):
+            advance(root, app.device, RCLONE, recover=True, transaction_id=operation)
+        app.scopes[key] = scope
+        app.start(key, "recover", transaction_id=operation)
         app.worker.join(timeout=15)
         self.assertEqual(app.job["result"], "ok")
-        self.assertEqual(cloud_head(root / "cloud")["snapshot"]["generation"], 1)
+        self.assertEqual(cloud_head(root / "cloud")["snapshot"]["transaction"], operation)
+
+    def test_unknown_publication_reconciles_without_republishing_after_revocation(self):
+        scope = Scope("snes", "core", "save", "game", "v1", "架空", True)
+        app = CloudApp(self.root, RCLONE, [scope])
+        key = scope.id
+        root = app.location(key)
+        app.toggle(key)
+        app.set_online(True)
+        write_tree(root / "devices" / app.device / "files", "game.srm", b"dummy")
+        adapter = app.adapters[key]
+        adapter.fault = "unknown"
+        app.start(key, "sync")
+        app.worker.join(timeout=15)
+        self.assertEqual(app.job["result"], "drive_publication_unknown")
+        held = adapter.head()
+        adapter.fault = None
+        app.scopes[key] = replace(scope, compatibility_verified=False)
+        with patch.object(adapter, "publish", side_effect=AssertionError("二重公開")) as publish:
+            app.start(key, "recover", transaction_id=held["pending"])
+            app.worker.join(timeout=15)
+        publish.assert_not_called()
+        self.assertEqual(app.job["result"], "ok")
+        self.assertEqual(adapter.head()["snapshot"], held["snapshot"])
+        self.assertIsNone(adapter.head()["pending"])
+
+    def test_local_only_partial_restore_finishes_existing_application_after_revocation(self):
+        app = demo_app(self.root, RCLONE)
+        key = next(iter(app.scopes))
+        scope = app.scopes[key]
+        root = app.location(key)
+        device = root / "devices" / app.device
+        peer = root / "devices" / "dummy-peer"
+        (device / "files" / "game.srm").unlink()
+        write_tree(peer / "files", "extra.srm", b"another dummy")
+        self.assertIsNotNone(prepare(root, "dummy-peer"))
+        self.assertEqual(advance(root, "dummy-peer", RCLONE), "ok")
+        app.toggle(key)
+        app.set_online(True)
+        authorization = lambda: app.authorize(key)
+        operation = prepare(root, app.device, transport=app.adapters[key], authorize=authorization)
+
+        def after_first_write(phase):
+            if phase == "local_file":
+                raise SyncError("interrupted")
+
+        with self.assertRaisesRegex(SyncError, "interrupted"):
+            advance(root, app.device, RCLONE, transport=app.adapters[key],
+                    authorize=authorization, checkpoint=after_first_write)
+        self.assertEqual(len(list((device / "files").iterdir())), 1)
+        head = cloud_head(root / "cloud")
+        app.scopes[key] = replace(scope, compatibility_verified=False)
+        app.start(key, "recover", transaction_id=operation)
+        app.worker.join(timeout=15)
+        self.assertEqual(app.job["result"], "ok")
+        self.assertEqual({p.name for p in (device / "files").iterdir()}, {"game.srm", "extra.srm"})
+        self.assertEqual(cloud_head(root / "cloud"), head)
 
     def test_storage_adapter_cannot_report_capacity_for_different_destination(self):
         scope = Scope("snes", "core", "save", "game", "v1", "架空", True)
@@ -356,6 +436,93 @@ class AppTests(unittest.TestCase):
         app.start(scope.id, "recover")
         app.worker.join(timeout=15)
         self.assertEqual(app.job["result"], "ok")
+
+
+    def test_supervisor_reaps_escaped_descendant(self):
+        scope = Scope("snes", "core", "save", "game", "v1", "架空", True)
+        child_pid = self.root / "child.pid"
+        fake = self.root / "forking-rclone"
+        child = ("from pathlib import Path; import os, signal, time; "
+                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 f"Path({str(child_pid)!r}).write_text(str(os.getpid())); time.sleep(60)")
+        fake.write_text(f"#!{sys.executable}\n"
+                        "import subprocess, sys, signal, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+                        "time.sleep(60)\n")
+        fake.chmod(0o700)
+        app = CloudApp(self.root, fake, [scope])
+        self.addCleanup(app.shutdown, 6)
+        app.toggle(scope.id)
+        app.set_online(True)
+        root = app.location(scope.id)
+        device = root / "devices" / app.device
+        write_tree(device / "files", "dummy.srm", b"keep")
+        app.start(scope.id, "sync")
+        deadline = time.monotonic() + 8
+        while not child_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        pid = int(child_pid.read_text())
+        self.assertEqual(app.request_stop(), "stop_requested")
+        self.assertTrue(app.shutdown(6))
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertTrue(app.job["transfer_stop_confirmed"])
+        self.assertIsNone(read(device / "transfer"))
+        self.assertIsNotNone(read(device / "pending"))
+        self.assertEqual((device / "files" / "dummy.srm").read_bytes(), b"keep")
+
+    def test_supervisor_loss_keeps_fence_and_rejects_operations(self):
+        scope = Scope("snes", "core", "save", "game", "v1", "架空", True)
+        fake = self.root / "failed-supervision"
+        fake.write_text(f"#!{sys.executable}\nimport os, signal\nos.kill(os.getppid(), signal.SIGKILL)\n")
+        fake.chmod(0o700)
+        app = CloudApp(self.root, fake, [scope])
+        app.toggle(scope.id)
+        app.set_online(True)
+        root = app.location(scope.id)
+        device = root / "devices" / app.device
+        write_tree(device / "files", "dummy.srm", b"keep")
+        app.start(scope.id, "sync")
+        app.worker.join(timeout=12)
+        self.assertEqual(app.job["result"], "transfer_unconfirmed")
+        self.assertFalse(app.job["transfer_stop_confirmed"])
+        self.assertEqual(read(device / "transfer"), read(device / "pending"))
+        self.assertEqual(read(root / "cloud" / "transfer"), read(device / "pending"))
+        register(root, "observer")
+        with self.assertRaisesRegex(SyncError, "transfer_unconfirmed"):
+            prepare(root, "observer")
+        for mode in ("sync", "recover"):
+            with self.assertRaisesRegex(SyncError, "transfer_unconfirmed"):
+                app.start(scope.id, mode)
+        with self.assertRaisesRegex(SyncError, "transfer_unconfirmed"):
+            with game_session(root, app.device):
+                self.fail("停止未確認でゲームを起動した")
+        self.assertEqual(cloud_head(root / "cloud")["snapshot"]["generation"], 0)
+
+    def test_reopen_rejects_foreign_and_missing_workspace_without_writes(self):
+        app = demo_app(self.root, RCLONE, host_managed=True)
+        key = next(iter(app.scopes))
+        app.toggle(key)
+        app.set_online(True)
+        app.start(key, "sync")
+        app.worker.join(timeout=15)
+        self.assertEqual(app.job["result"], "ok")
+        self.assertTrue(app.shutdown(5))
+        digest_before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        for fields in ({"device": "other"}, {"group": "other"}):
+            with self.assertRaisesRegex(SyncError, "invalid_host_workspace"):
+                reopen_app(self.root, RCLONE, **fields)
+        reopened = reopen_app(self.root, RCLONE)
+        self.assertTrue(reopened.enabled(key))
+        self.assertTrue(reopened.state()["scopes"][0]["conflicts"])
+        self.assertEqual(digest_before, {path: path.read_bytes() for path in self.root.rglob("*")
+                                         if path.is_file()})
+        binding = app.location(key) / "mock-root"
+        binding.unlink()
+        with self.assertRaises(SyncError):
+            reopen_app(self.root, RCLONE)
+        self.assertFalse(binding.exists())
+        self.assertEqual(len(list(self.root.glob("s-*"))), len(app.scopes))
 
 
 if __name__ == "__main__":
