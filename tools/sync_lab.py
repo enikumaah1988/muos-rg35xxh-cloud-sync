@@ -1,4 +1,5 @@
 """架空データ専用の永続同期エンジン。一つの隔離ルートは一つの同期範囲。"""
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -8,14 +9,14 @@ from uuid import uuid4
 
 from cloud_sync import SyncError, choose_version, validate_names
 from sync_lab_actions import (
-    action_details, apply_choice, confirmation, finalize_outcome, find_archive, indexed, fingerprint,
+    action_details, apply_choice, confirmation, conflict_details, finalize_outcome, find_archive, indexed, fingerprint,
 )
 from sync_lab_safety import capacity_plan, evidence_record, preserve_evidence, verify_evidence
 from sync_lab_storage import (
     check_file, copy_tree, directory, flush_dir, inventory, lock, new_dir, read, require, save,
 )
 
-SCHEMA = 3
+SCHEMA = 4
 EMPTY = {"generation": 0, "transaction": None, "files": {}}
 TERMINAL = {"complete", "stale", "deferred"}
 PHASES = (
@@ -69,6 +70,7 @@ def register(root, name, *, scope=None):
     save(device / "outcome", {"last": None, "conflicts": {}, "inventory": {}, "resync": False})
     save(device / "pending", None)
     save(device / "start", None)
+    write_guard(device, None)
     save(device / "policy", {"enabled": True})
     save(device / "game", {"settled": True, "unsent": False})
 
@@ -95,9 +97,51 @@ def check_snapshot(cloud, snapshot):
             raise SyncError("cloud_integrity") from error
 
 
-def journals(device):
+def directory_stamp(device):
+    status = directory(device / "transactions").stat()
+    return [status.st_dev, status.st_ino, status.st_mtime_ns, status.st_ctime_ns]
+
+
+def write_guard(device, operation):
+    save(device / "guard", {"operation": operation, "directory": directory_stamp(device)})
+
+
+def read_guard(device):
+    guard = read(device / "guard")
+    require(isinstance(guard, dict) and set(guard) == {"operation", "directory"}
+            and isinstance(guard["directory"], list) and len(guard["directory"]) == 4
+            and all(type(value) is int for value in guard["directory"])
+            and (guard["operation"] is None or isinstance(guard["operation"], str)
+                 and re.fullmatch(r"[0-9a-f]{32}", guard["operation"])), "invalid_guard")
+    return guard
+
+
+def guard_pending(device):
+    guard = read_guard(device)
     pending = read(device / "pending")
-    require(read(device / "start") is None, "start_recovery_required")
+    require(not read(device / "start"), "start_recovery_required")
+    require(guard["directory"] == directory_stamp(device), "journal_missing_or_directory_changed")
+    require(pending is None or isinstance(pending, str) and re.fullmatch(r"[0-9a-f]{32}", pending),
+            "invalid_transaction")
+    if guard["operation"] != pending:
+        # 完了済みのガード解除と保留解除の間だけ再開を許す。
+        require(guard["operation"] is None and pending is not None, "journal_missing")
+        require(read(device / "transactions" / pending / "journal")["finalized"],
+                "orphan_journal")
+    if pending is not None:
+        record = read(device / "transactions" / pending / "journal")
+        require(record.get("id") == pending and record.get("schema") == SCHEMA, "invalid_journal")
+    return pending
+
+
+def release_pending(device, checkpoint=lambda _: None):
+    write_guard(device, None)
+    checkpoint("after_guard_clear")
+    save(device / "pending", None)
+
+
+def journals(device):
+    pending = guard_pending(device)
     active = (None, None)
     for transaction in sorted((device / "transactions").iterdir()):
         require(transaction.is_dir() and not transaction.is_symlink(), "invalid_transaction")
@@ -157,6 +201,8 @@ def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
             "invalid_start")
     require(transaction_id in (None, operation), "wrong_transaction")
     folder = device / "transactions" / operation
+    guard = read_guard(device)
+    require(guard["operation"] in (None, operation), "invalid_guard")
     pending = read(device / "pending")
     require(pending in (None, operation), "start_pending_mismatch")
     head = cloud_head(cloud)
@@ -189,11 +235,12 @@ def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
     flush_dir(folder)
     save(device / "start", {**intent, "sealed": True})
     checkpoint("start_sealed")
+    write_guard(device, operation)
     save(device / "start", None)
     return folder, record
 
 
-def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None, confirm=None):
+def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None, confirm=None, transport=None):
     if not online:
         return "offline"
     device = device_path(root, name)
@@ -202,8 +249,10 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None,
         if not read(device / "policy")["enabled"]:
             return "disabled"
         require(read(device / "game")["settled"], "save_unsettled")
-        require(journals(device)[0] is None, "recovery_required")
+        require(guard_pending(device) is None, "recovery_required")
         head = cloud_head(cloud)
+        if transport:
+            transport.inspect(cloud, head)
         require(head["pending"] is None, "cloud_recovery_required")
         shared = head["snapshot"]
         baseline = read(device / "baseline")
@@ -234,6 +283,7 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None,
         record = {"id": operation, "schema": SCHEMA, "phase": "preflight",
                   "mode": "initial" if baseline == EMPTY else "normal",
                   "head": shared, "baseline_before": baseline, "before": before, "action": action,
+                  "scope": read(device / "scope"), "observed_at": datetime.now(timezone.utc).isoformat(),
                   "error": None, "finalized": False}
         intent = {"record": record, "sealed": False}
         save(device / "start", intent, hook=lambda step: checkpoint("start_intent_" + step))
@@ -350,10 +400,12 @@ def verify_preservation(transaction, record):
                 check_file(directory(transaction / "archive") / content, content)
 
 
-def publish_cloud(cloud, transaction, record, stage_root, checkpoint):
+def publish_cloud(cloud, transaction, record, stage_root, checkpoint, transport):
     next_snapshot = snapshot(record)
     if next_snapshot == record["head"]:
         return 0
+    if transport:
+        transport.before_publish(cloud, record)
     copied = 0
     for name, content in next_snapshot["files"].items():
         obj = object_path(cloud, content)
@@ -362,11 +414,15 @@ def publish_cloud(cloud, transaction, record, stage_root, checkpoint):
         else:
             copied += copy_tree(obj.parent, content, stage_root / name, content)
             checkpoint("generation_object")
+            if transport:
+                transport.after_object()
     save(directory(cloud / "generations") / transaction.name, next_snapshot)
     checkpoint("generation_manifest")
     check_snapshot(cloud, next_snapshot)
     save(cloud / "head", {"snapshot": next_snapshot, "pending": transaction.name})
     checkpoint("after_cloud")
+    if transport:
+        transport.after_publish()
     return copied
 
 
@@ -387,11 +443,16 @@ def clear_cloud_pending(cloud, transaction):
 
 
 def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limit=None,
-            checkpoint=lambda _: None, transaction_id=None, capacity_limits=None, transfer_observer=None):
+            checkpoint=lambda _: None, transaction_id=None, capacity_limits=None, transfer_observer=None,
+            online=True, transport=None):
+    if not online:
+        return "offline"
     device = device_path(root, name)
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate") as device_fd, lock(cloud / "gate") as cloud_fd:
         require(read(device / "game")["settled"], "save_unsettled")
+        if transport:
+            transport.inspect(cloud, cloud_head(cloud))
         intent = read(device / "start")
         if intent is not None:
             require(recover, "start_recovery_required")
@@ -418,7 +479,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
         if record["phase"] in {"stale", "deferred"}:
             require(recover and record["finalized"], "recovery_required")
             clean_staging(cloud, record)
-            save(device / "pending", None)
+            release_pending(device)
             if record["phase"] == "deferred":
                 return "deferred"
             return "reconfirmation_required" if record.get("action") else "replan"
@@ -428,7 +489,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
         try:
             return resume(device, cloud, transaction, record, rclone, archive_limit,
                           stage_limit, checkpoint, (device_fd, cloud_fd), capacity_limits,
-                          transfer_observer)
+                          transfer_observer, transport)
         except (SyncError, OSError) as error:
             record["error"] = str(error) if isinstance(error, SyncError) else "filesystem_error"
             try:
@@ -439,7 +500,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
 
 
 def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limit,
-           checkpoint, pass_fds, capacity_limits, transfer_observer):
+           checkpoint, pass_fds, capacity_limits, transfer_observer, transport):
     current_phase = record["phase"]
     head = cloud_head(cloud)
     if current_phase == "preflight":
@@ -461,7 +522,7 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         allowed_local(device, record, published=False)
         phase(transaction, record, "stale", finalized=True, error="generation_changed")
         clean_staging(cloud, record)
-        save(device / "pending", None)
+        release_pending(device)
         return "reconfirmation_required" if record.get("action") else "replan"
     if shared_changed and current_phase != "complete":
         require(already_published or before_publication and head["snapshot"] == record["head"],
@@ -479,12 +540,15 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         phase(transaction, record, record["phase"], capacity=capacity)
         archived = archive_versions(device, cloud, transaction, record, archive_limit, checkpoint)
         verify_preservation(transaction, record)
-        phase(transaction, record, "archived", archived_bytes=archived)
+        phase(transaction, record, "archived", archived_bytes=archived,
+              conflict_details=conflict_details(device, cloud, transaction, record))
         stage_root, staged = stage(device, cloud, transaction, record, rclone, stage_limit,
                                   checkpoint, pass_fds, transfer_observer)
         protected = preserve_evidence(device, transaction, record, expected, checkpoint)
         phase(transaction, record, "staged", staged_bytes=staged, evidence_bytes=protected)
-        copied = publish_cloud(cloud, transaction, record, stage_root, checkpoint)
+        if transport:
+            transport.before_transfer(cloud, record)
+        copied = publish_cloud(cloud, transaction, record, stage_root, checkpoint, transport)
         phase(transaction, record, "cloud_published", shared_bytes=copied)
     check_snapshot(cloud, expected)
     require(verify_evidence(cloud.parent, record["id"], expected)
@@ -521,7 +585,7 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
     clean_staging(cloud, record)
     phase(transaction, record, "complete", error=None, finalized=True)
     checkpoint("before_local_clear")
-    save(device / "pending", None)
+    release_pending(device, checkpoint)
     return "ok" if expected == latest else "resync_required"
 
 
@@ -541,7 +605,7 @@ def defer_before_publication(root, name):
         require(inventory(device / "files") == record["before"]["local"], "local_changed")
         phase(transaction, record, "deferred", finalized=True)
         clean_staging(cloud, record)
-        save(device / "pending", None)
+        release_pending(device)
         return "deferred"
 
 

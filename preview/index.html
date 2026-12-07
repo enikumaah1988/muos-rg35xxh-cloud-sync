@@ -4,168 +4,247 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cloud Sync</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0a1016;color:#edf5f5;font:17px "Noto Sans CJK JP",sans-serif}
-main{width:min(640px,100%);height:480px;margin:auto;background:#101d25;display:grid;grid-template-rows:73px 1fr 52px}
-header,footer{display:flex;align-items:center;justify-content:space-between;padding:0 24px;background:#162730}
-h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:.02em}h2{font-size:21px}header span,small{color:#9eb9c0}
-section{padding:16px 24px;min-height:0;overflow:auto}section p{margin:7px 0;color:#a9c1c8}
-.status{padding:10px 15px;margin-bottom:12px;border-left:4px solid #7cdbb4;background:#1a3038}
-.status p{margin:3px 0;font-size:14px} progress{width:100%;height:8px;accent-color:#81e7bc}
-button{width:100%;padding:7px 12px;margin:0 0 5px;text-align:left;color:inherit;background:#1c303a;border:2px solid transparent;border-radius:5px;font:inherit;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
-button:focus-visible{outline:0;border-color:#81e7bc;background:#254743}button:disabled{opacity:.56;cursor:default}
-button small{font-size:13px}footer{font-size:14px;color:#b7d2d5}
-kbd{display:inline-grid;place-items:center;min-width:23px;height:23px;margin-right:4px;border:1px solid #829ca5;border-radius:5px;font:inherit;color:#fff}
+:root{color-scheme:dark;--bg:#101822;--panel:#192633;--border:#344656;--ink:#f1f7f9;--soft:#b3c7d5;--mint:#9af0c8;--gold:#ffd192}
+*{box-sizing:border-box}body{margin:0;background:#090e15;color:var(--ink);font:16px "Noto Sans CJK JP",sans-serif}
+main{width:min(640px,100vw);height:480px;margin:auto;background:var(--bg);display:grid;grid-template-rows:68px 1fr 46px}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:0 24px;background:#131f2a}
+header{border-bottom:1px solid var(--border)}header b{font-size:23px;letter-spacing:.02em}header span{font-size:13px;color:var(--mint)}
+footer{border-top:1px solid var(--border);font-size:13px;color:var(--soft)}
+kbd{border:1px solid #647b8b;padding:2px 6px;border-radius:4px;color:var(--ink);font:inherit}
+section{min-height:0;overflow:auto;padding:14px 24px 12px}h1,h2,p{margin:0}h1{font-size:23px;margin-bottom:9px}
+p{color:var(--soft);line-height:1.5;margin-bottom:8px;overflow-wrap:anywhere}
+small{color:var(--soft);font:inherit;font-size:13px}b{font-weight:650}
+.summary,.version{background:var(--panel);border:1px solid var(--border);border-radius:9px;padding:10px 13px;margin-bottom:10px}
+.summary{border-left:4px solid var(--mint)}.summary strong{display:block;font-size:19px;margin-bottom:4px}
+.decision-row{display:flex;gap:6px;margin:6px 0}.decision-row button{justify-content:center;padding:6px 4px}
+.version strong{display:block;color:var(--mint);margin-bottom:4px}.version p{font-size:13px;margin:3px 0}
+button{width:100%;display:flex;justify-content:space-between;gap:12px;align-items:center;text-align:left;color:var(--ink);
+background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:8px 12px;margin-bottom:5px;font:inherit;cursor:pointer}
+button span{min-width:0;overflow-wrap:anywhere}button small{text-align:right;flex-shrink:0}
+button:focus{outline:2px solid var(--mint);outline-offset:-2px;background:#233d42}
+button:disabled{opacity:.48;cursor:default}.warning{color:var(--gold)}code{overflow-wrap:anywhere;font:12px monospace}
 </style>
 <main>
-<header><h1>Cloud Sync</h1><span>RG35XX H · 模擬画面</span></header>
-<section id="screen" aria-label="同期画面"></section>
+<header><b>Cloud Sync</b><span id="network">オフライン</span></header>
+<section id="screen" aria-label="Cloud Sync 操作画面"></section>
 <footer><span><kbd>↑↓</kbd> 選択</span><span><kbd>A</kbd> 決定</span><span><kbd>B</kbd> 戻る</span></footer>
 </main>
 <script>
 const screen = document.querySelector('#screen');
-const pages = [];
-let online = true;
-let timing = '手動のみ';
-let status = '同期できます';
-let last = '未実行';
-let progress = -1;
-let outcome = '未実行';
-let hasConflict = false;
-let needsRecovery = false;
-const options = [
-  ['セーブデータ', true], ['ROM', false], ['セーブステート', false],
-  ['ゲーム設定', false], ['メタデータ', false]
-];
-function line(text) {
-  const p = document.createElement('p');
-  p.textContent = text;
-  screen.append(p);
-}
-function button(label, action, detail = '', disabled = false) {
-  const item = document.createElement('button');
-  item.textContent = label;
-  item.disabled = disabled;
-  if (detail) {
-    const hint = document.createElement('small');
-    hint.textContent = detail;
-    item.append(hint);
+const pages = [{name:'home'}];
+let data = {online:false, scopes:[], job:null};
+let error = '';
+let inFlight = false;
+let polling = false;
+const kindName = {save:'セーブデータ',rom:'ROM',state:'セーブステート',settings:'ゲーム設定',metadata:'メタデータ'};
+const messages = {
+  ok:'同期・照合完了', noop:'変更はありません', offline:'オフラインのため見送り', deferred:'選択を保留しました',
+  resync_required:'最新世代への再同期が必要です', reconfirmation_required:'共有または現行版が変わりました。再確認してください',
+  drive_interrupted:'通信中断・復旧待ち', drive_publication_unknown:'公開結果を確認できません。復旧で照合します',
+  drive_auth_expired:'認証切れ・接続待ち', drive_list_incomplete:'共有一覧が未完了です',
+  drive_duplicate_name:'共有に同名ファイルがあります', recovery_required:'復旧待ち', interrupted:'中断・復旧待ち',
+  busy:'処理中です', scope_disabled:'同期対象が無効です', unresolved_conflict:'未解決競合があります',
+  sync_other_files_first:'対象外の差分があります。先に通常同期を実行してください'
+};
+const phases = {prepare:'事前確認',planned:'同期計画を作成',archive_file:'旧版を退避',stage_file:'差分を準備',
+  stage_verified:'ステージを照合',evidence_verified:'保全資料を照合',generation_object:'共有ファイルを公開',
+  after_cloud:'共有世代を確定',local_file:'端末ファイルを反映',before_baseline:'内容と保全を照合',
+  before_local_clear:'完了記録を確定'};
+function message(code) {
+  if (!code) return '';
+  const [tag, need, free] = String(code).split(':');
+  if (tag === 'drive_quota' || tag === 'capacity_filesystem') {
+    return '容量不足。必要 ' + Number(need).toLocaleString('ja-JP') + ' B'
+      + (free ? ' ／ 空き ' + Number(free).toLocaleString('ja-JP') + ' B' : '');
   }
-  item.addEventListener('click', action);
-  screen.append(item);
+  return messages[tag] || '操作を停止しました（' + tag + '）';
 }
-function open(title, render) {
-  pages.push({title, render});
-  show();
+function element(tag, value, parent=screen, css='') {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  node.className = css;
+  parent.append(node);
+  return node;
 }
-function show(focus = 0) {
+function button(label, action, detail='', disabled=false, parent=screen) {
+  const node = element('button', '', parent);
+  element('span',label,node);
+  if (detail) element('small',detail,node);
+  node.disabled = disabled;
+  node.onclick = async () => {
+    if (inFlight) return;
+    inFlight = true;
+    error = '';
+    try { await action(); } catch (problem) { error = message(problem.message); }
+    finally { inFlight=false; draw(); }
+  };
+}
+function current() { return pages.at(-1); }
+function go(name, args={}) { pages.push({name,...args}); }
+function back() { if (pages.length>1 && !data.job?.running && !inFlight) {pages.pop(); error=''; draw();} }
+async function post(action, payload={}) {
+  const response = await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...payload})});
+  const value = await response.json();
+  if (!response.ok) throw Error(value.error);
+  return value.result;
+}
+async function refresh() {
+  const response = await fetch('/api/state');
+  data = await response.json();
+}
+function scope(id) { return data.scopes.find(row => row.id===id); }
+function label(row) { return kindName[row.kind]; }
+function rows() { return data.scopes.filter(row => row.enabled); }
+function stateText(row) {
+  const s = row.status;
+  if (s.error) return message(s.error);
+  if (s.recovery) return '復旧待ち';
+  if (s.conflicts?.length) return '未解決競合あり';
+  if (s.initial_unsynced) return '初回未同期';
+  if (s.unsent) return '未送信あり';
+  if (s.resync_required) return '再同期が必要';
+  return data.online?'前回同期を完了':'共有世代は未確認';
+}
+async function start(id, mode, selection, token) {
+  const job = await post('start',{scope:id,mode,selection,token});
+  data.job=job;
+  go('progress',{id});
+  if (!job.running) await refresh();
+}
+function pick(title, choices, fn) {
+  element('h1',title);
+  if (!choices.length) element('p','対象がありません。同期対象を有効にしてください。');
+  for (const row of choices) button(label(row),()=>fn(row),stateText(row));
+}
+async function previewAction(id, selection) {
+  const selectionView=await post('preview',{scope:id,selection});
+  if (typeof selectionView==='string') throw Error(selectionView);
+  go('confirmation',{id,selection,selectionView});
+}
+function draw() {
+  const focused=[...screen.querySelectorAll('button:not(:disabled)')].indexOf(document.activeElement);
   screen.replaceChildren();
-  const {title, render} = pages.at(-1);
-  if (title) {
-    const heading = document.createElement('h2');
-    heading.textContent = title;
-    screen.append(heading);
-  }
-  render();
-  const buttons = screen.querySelectorAll('button:not(:disabled)');
-  buttons[Math.min(focus, buttons.length - 1)]?.focus({preventScroll:true});
-}
-function back() {
-  if (pages.length > 1) {
-    pages.pop();
-    show();
-  }
-}
-function start(recover = false) {
-  if (!online || progress >= 0 || (needsRecovery && !recover)) return;
-  progress = 0;
-  status = recover ? '復旧中' : '同期中';
-  show();
-  const timer = setInterval(() => {
-    progress += 25;
-    if (progress >= 100 || !online) {
-      clearInterval(timer);
-      progress = -1;
-      needsRecovery = !online;
-      if (online) {
-        hasConflict = true;
-        outcome = '5 件を照合 · 競合 1 件を保全';
-        last = new Date().toLocaleString('ja-JP', {hour12:false});
-        status = '同期完了';
-      } else {
-        outcome = '通信中断';
-        status = '復旧が必要です';
-      }
+  document.querySelector('#network').textContent=data.online?'模擬接続中':'オフライン';
+  const view=current();
+  if (error) element('p',error,screen,'warning');
+  if (view.name==='home') {
+    const summary=element('div','',screen,'summary');
+    const selected=rows();
+    const last=selected.map(row=>row.status.last_success?.finished_at).filter(Boolean).sort().at(-1);
+    const flags=[];
+    if (!selected.length) flags.push('初回未同期');
+    else for (const row of selected) flags.push(stateText(row));
+    if(selected.some(row=>row.status.unsent)) flags.push('未送信あり');
+    if(selected.some(row=>row.status.recovery)) flags.push('復旧待ち');
+    element('strong',[...new Set(flags)].join(' ／ '),summary);
+    element('small','最終成功　'+(last?new Date(last).toLocaleString('ja-JP'):'未記録'),summary);
+    button('今すぐ同期',()=>go('sync'),'手動');
+    button('同期対象',()=>go('targets'),selected.length+' 件有効');
+    button('未解決競合',()=>go('conflicts'),data.scopes.reduce((total,row)=>total+row.conflicts.length,0)+' 件');
+    button('旧版復元',()=>go('restore'));
+    button('エラー・復旧',()=>go('recovery'));
+    button('設定',()=>go('settings'));
+  } else if (view.name==='targets') {
+    element('h1','同期対象');
+    for (const row of data.scopes) button(label(row),async()=>{
+      await post('toggle',{scope:row.id}); await refresh();
+    },row.allowed?(row.enabled?'有効':'無効'):'互換性未確認',!row.allowed);
+  } else if (view.name==='sync' || view.name==='recovery' || view.name==='restore') {
+    const key=view.name;
+    pick({sync:'今すぐ同期',recovery:'エラー・復旧',restore:'旧版復元'}[key],
+      key==='sync'?rows():data.scopes,async row=>{
+        if(key==='sync') go('sync-confirm',{id:row.id});
+        if(key==='recovery') go('recover-confirm',{id:row.id});
+        if(key==='restore') go('archives',{id:row.id,items:await post('archives',{scope:row.id})});
+      });
+  } else if (view.name==='sync-confirm' || view.name==='recover-confirm') {
+    const recovery=view.name==='recover-confirm';
+    element('h1',recovery?'復旧の確認':'同期前確認');
+    element('p',scope(view.id)?.title || 'ゲーム情報未取得');
+    element('p',recovery?'公開済みの世代と保全資料を照合します。':'対象の差分を照合し、上書き前に旧版を保全します。');
+    button(recovery?'照合して復旧':'同期を開始',()=>start(view.id,recovery?'recover':'sync'));
+  } else if (view.name==='progress') {
+    const job=data.job;
+    element('h1',job?.running?'同期処理中':'同期結果');
+    element('p',job?.running?(phases[job.phase]||'照合中'):message(job?.result));
+    if(job?.running) button('中断を要求',()=>post('stop'));
+    else button('ホームに戻る',()=>{pages.splice(1);});
+  } else if (view.name==='settings') {
+    element('h1','設定');
+    element('p','この切り替えは試験用です。端末のWi-Fi設定は操作しません。');
+    button('模擬接続',async()=>{await post('online',{value:!data.online});await refresh();},data.online?'オン':'オフ');
+  } else if (view.name==='conflicts') {
+    element('h1','未解決競合');
+    const items=data.scopes.flatMap(row=>row.conflicts.map(item=>({row,item})));
+    if (!items.length) element('p','未解決の競合はありません。');
+    for (const {row,item} of items) button(item.game_title||'ゲーム情報未取得',async()=>{
+      const details=await post('conflict',{scope:row.id,id:item.id});
+      go('conflict',{id:row.id,details});
+    },label(row));
+  } else if (view.name==='conflict') {
+    const c=view.details;
+    element('h1','競合詳細');
+    element('p',c.game_title||'ゲーム情報未取得');
+    element('p',`${kindName[c.scope.kind]||'種別未取得'} ／ ゲームID ${c.game||'未取得'} ／ ${c.scope.core||'未取得'} ／ ${c.scope.compatibility||'未取得'} ／ 世代 ${c.generation}`);
+    const decisions=element('div','',screen,'decision-row');
+    for (const [choice,text] of [['local','端末版を採用'],['remote','共有版を採用'],['defer','決定を保留']]) {
+      button(text,()=>previewAction(view.id,{kind:'resolve',id:c.id,choice}),'',false,decisions);
     }
-    if (pages.length === 1) show();
-  }, 280);
-}
-function scope() {
-  line('RG35XX H ／ SNES ／ Snes9x');
-  options.forEach(([label, enabled], index) => {
-    button(label, () => {options[index][1] = !enabled; show(index);}, enabled ? '有効' : '無効');
-  });
-  line('PS2・DS の ROM はこの例では対象外です。');
-}
-function settings() {
-  button('Wi-Fi（模擬）', () => {
-    online = !online;
-    if (progress < 0) status = needsRecovery ? '復旧が必要です' : '同期できます';
-    show();
-  }, online ? 'オン' : 'オフ');
-  button('同期タイミング', () => {
-    timing = timing === '手動のみ' ? '手動＋ゲーム前後' : '手動のみ';
-    show(1);
-  }, timing);
-  line('オフライン時は同期を見送り、ゲームは起動できます。');
-}
-function result() {
-  line(outcome);
-  button('競合を確認', () => open('競合を確認', () => {
-    line(hasConflict ? '架空ゲームの端末版と共有版を両方保全しました。' : '競合はありません。');
-    button('戻る', back);
-  }));
-  button('エラー・復旧', () => open('エラー・復旧', () => {
-    line(needsRecovery ? '通信中断。再接続後に復旧を開始できます。' : '未解決のエラーはありません。');
-    button('照合して再試行', () => {back(); back(); start(true);}, '', !needsRecovery || !online);
-    button('戻る', back);
-  }));
-  button('戻る', back);
-}
-function home() {
-  const panel = document.createElement('div');
-  panel.className = 'status';
-  panel.setAttribute('aria-live', 'polite');
-  const heading = document.createElement('h2');
-  heading.textContent = online ? status : 'オフライン';
-  const stamp = document.createElement('p');
-  stamp.textContent = '最終成功 ' + last;
-  panel.append(heading, stamp);
-  if (progress >= 0) {
-    const bar = document.createElement('progress');
-    bar.max = 100;
-    bar.value = progress;
-    bar.setAttribute('aria-label', '同期進捗');
-    panel.append(bar);
+    for (const [side,v] of Object.entries(c.version_details)) {
+      const box=element('div','',screen,'version');
+      const sideLabel=side==='local'?'端末版':'共有版';
+      element('strong',sideLabel,box);
+      element('p',`${v.size.toLocaleString('ja-JP')} B・${v.archive_verified?'退避照合済み':'退避照合失敗'}・${v.matches_local_now?'現在の端末版':'現在の端末版と異なる'}`,box);
+      element('p',`取得元 ${v.observed_device||'未取得'} ／ 取得 ${v.observed_at?new Date(v.observed_at).toLocaleString('ja-JP'):'未取得'}`,box);
+      element('code',v.sha256,box);
+    }
+    element('p','競合ID '+c.id);
+  } else if(view.name==='archives') {
+    element('h1','復元できる旧版');
+    if(!view.items.length) element('p','復元できる旧版はありません。');
+    for(const item of view.items) button(item.name,()=>previewAction(view.id,{kind:'restore',...item}),item.sha256.slice(0,12));
+  } else if(view.name==='confirmation') {
+    const v=view.selectionView;
+    element('h1',view.selection.kind==='restore'?'復元前確認':'採用前確認');
+    element('p',`対象 ${v.name} ／ 共有世代 ${v.shared_generation}`);
+    const box=element('div','',screen,'version');
+    for(const [title,value] of [['採用版',v.sha256],['現在の端末版',v.current_local],['現在の共有版',v.current_remote]]) {
+      element('p',title,box);element('code',value||'該当なし',box);
+    }
+    button('確認して実行',()=>start(view.id,view.selection.kind,view.selection,v.confirmation));
   }
-  screen.append(panel);
-  button('今すぐ同期', () => start(), progress >= 0 ? progress + '%' : '手動', !online || progress >= 0 || needsRecovery);
-  button('同期対象', () => open('同期対象', scope), '機種・コア・データ種別');
-  button('結果・競合・エラー', () => open('同期結果', result), outcome);
-  button('設定', () => open('同期設定', settings), timing);
+  const buttons=screen.querySelectorAll('button:not(:disabled)');
+  buttons[Math.max(0,Math.min(focused,buttons.length-1))]?.focus({preventScroll:true});
 }
-document.addEventListener('keydown', event => {
-  const buttons = [...screen.querySelectorAll('button:not(:disabled)')];
-  const index = buttons.indexOf(document.activeElement);
-  const key = event.key.toLowerCase();
-  if (key === 'arrowdown' || key === 'arrowup') {
-    event.preventDefault();
-    const next = index < 0 ? 0 : index + (key === 'arrowdown' ? 1 : -1);
-    buttons[(next + buttons.length) % buttons.length]?.focus();
-  } else if (key === 'a' || key === 'b' || key === 'escape') {
-    event.preventDefault();
-    if (key === 'a') buttons[index]?.click();
-    else back();
-  }
+function input(key) {
+  const buttons=[...screen.querySelectorAll('button:not(:disabled)')];
+  const index=buttons.indexOf(document.activeElement);
+  if(key==='up'||key==='down') {
+    const step=key==='up'?-1:1;
+    buttons[(index+step+buttons.length)%buttons.length]?.focus();
+  } else if(key==='a') buttons[index]?.click();
+  else if(key==='b') back();
+}
+document.addEventListener('keydown',event=>{
+  const key={ArrowUp:'up',ArrowDown:'down',a:'a',A:'a',Enter:'a',b:'b',B:'b',Escape:'b'}[event.key];
+  if(key && !event.repeat){event.preventDefault(); input(key);}
 });
-open('', home);
+let padState=[];
+function gamepad() {
+  const pad=navigator.getGamepads?.().find(p=>p);
+  if(pad){
+    const next=[12,13,0,1].map(i=>Boolean(pad.buttons[i]?.pressed));
+    next.forEach((down,i)=>{if(down&&!padState[i])input(['up','down','a','b'][i]);});
+    padState=next;
+  } else padState=[];
+  requestAnimationFrame(gamepad);
+}
+requestAnimationFrame(gamepad);
+refresh().then(draw).catch(()=>{error='ホスト用アプリを起動してください。';draw();});
+setInterval(async()=>{
+  if(polling || inFlight || !data.job?.running) return;
+  polling=true;
+  try{await refresh();draw();}catch{error='状態を取得できません。';draw();}
+  finally{polling=false;}
+},170);
 </script>

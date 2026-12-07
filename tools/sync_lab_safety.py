@@ -59,7 +59,7 @@ def capacity_plan(device, cloud, transaction, record, expected, source_for, obje
         if limits is not None and area in limits:
             require(need[area] <= limits[area], "capacity_" + area)
     for filesystem, bytes_needed in volumes.items():
-        require(bytes_needed <= free[filesystem], "capacity_filesystem")
+        require(bytes_needed <= free[filesystem], f"capacity_filesystem:{bytes_needed}:{free[filesystem]}")
     return {"required": need, "free_by_filesystem": {str(key): value for key, value in free.items()},
             "retained_stage_bytes": residual, "incomplete_allocated_bytes": already_allocated,
             "test_limits": limits,

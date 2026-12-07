@@ -9,7 +9,7 @@ import time
 
 from cloud_sync import SyncError
 
-from sync_lab import check_snapshot, cloud_head, device_path, journals
+from sync_lab import check_snapshot, cloud_head, device_path, guard_pending, journals
 from sync_lab_actions import fingerprint, indexed
 from sync_lab_storage import inventory, lock, read, require, save
 
@@ -21,10 +21,13 @@ def set_enabled(root, name, enabled):
         save(device / "policy", {"enabled": enabled})
 
 
-def status_locked(device, online, *, verify=False):
+def status_locked(device, online, *, verify=False, transport=None):
     game = read(device / "game")
     baseline = read(device / "baseline")
-    recovery = bool(read(device / "pending") or read(device / "start"))
+    try:
+        recovery = guard_pending(device) is not None
+    except (SyncError, OSError):
+        recovery = True
     outcome = indexed(device)
     last = outcome["last"]
     if not recovery and last:
@@ -38,6 +41,8 @@ def status_locked(device, online, *, verify=False):
         cloud = device.parent.parent / "cloud"
         with lock(cloud / "gate"):
             head = cloud_head(cloud)
+            if transport:
+                transport.inspect(cloud, head)
             cloud_snapshot = head["snapshot"]
             if verify:
                 check_snapshot(cloud, cloud_snapshot)
@@ -54,10 +59,10 @@ def status_locked(device, online, *, verify=False):
                 recovery or conflicts or not game["settled"] or unsent or resync))}
 
 
-def game_status(root, name, *, online=True, verify=False):
+def game_status(root, name, *, online=True, verify=False, transport=None):
     device = device_path(root, name)
     with lock(device / "gate"):
-        return status_locked(device, online, verify=verify)
+        return status_locked(device, online, verify=verify, transport=transport)
 
 
 @contextmanager
@@ -65,7 +70,7 @@ def game_session(root, name):
     device = device_path(root, name)
     with lock(device / "gate") as gate_fd:
         # 起動可否は端末の確定状態を使う。Wi-Fi や全件照合を待たない。
-        require(not read(device / "pending") and not read(device / "start"), "recovery_required")
+        require(guard_pending(device) is None, "recovery_required")
         require(read(device / "game")["settled"], "save_unsettled")
         outcome = indexed(device)
         require(not outcome["conflicts"], "unresolved_conflict")

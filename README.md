@@ -10,4 +10,5 @@ GitHubでは開発資料と確認済みのソースをPublicで管理します�
 
 - [同期エンジンの品質レビューと試験](docs/sync-quality-review.md)
 - [正式プロファイル・Drive・muOS アプリの設計](docs/cloud-sync-design.md)
-- [640×480 操作プレビュー](preview/index.html)
+- [ホスト用 640×480 アプリの起動と操作](docs/cloud-sync-design.md#ホスト画面と起動)
+- [パッケージ候補の組立と導入設計](package/cloud-sync/README.md)

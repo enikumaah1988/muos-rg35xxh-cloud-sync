@@ -1,5 +1,5 @@
 """競合の採用・旧版復元の明示確認と永続索引。"""
-from pathlib import PurePosixPath
+from datetime import datetime, timezone
 import re
 
 from cloud_sync import SyncError, validate_names
@@ -87,6 +87,39 @@ def fingerprint(root):
     return result
 
 
+def conflict_details(device, cloud, transaction, record):
+    scope = record["scope"]
+    shared = record["head"]["transaction"]
+    source = None
+    if shared:
+        path = cloud.parent / "evidence" / shared / "manifest"
+        if path.exists():
+            source = read(path)
+    result = {}
+    for name, versions in record["plan"]["conflicts"].items():
+        key = digest(canonical([record["id"], name]))
+        metadata = {}
+        for side, content in versions.items():
+            archived = transaction / "archive" / content
+            check_file(archived, content)
+            observed = device.name if side == "local" else None
+            if side == "remote" and source and (
+                source["before"]["local"].get(name) == content
+                and source["before"]["remote"].get(name) != content
+                and source["published"]["files"].get(name) == content
+            ):
+                observed = source["owner"]
+            metadata[side] = {"sha256": content, "size": archived.stat().st_size,
+                              "observed_device": observed, "observed_at": record["observed_at"],
+                              "archive_verified": True,
+                              "matches_published": record["plan"]["winners"][name] == content}
+        result[key] = {"id": key, "origin": record["id"], "name": name, "versions": versions,
+                       "device": device.name, "game": scope.get("game_id"), "scope": scope,
+                       "game_title": scope.get("title"), "generation": record["head"]["generation"],
+                       "version_details": metadata}
+    return result
+
+
 def finalize_outcome(device, record, expected, latest, *, inventory_stamp):
     outcome = indexed(device)
     if outcome["last"] is None or outcome["last"]["id"] != record["id"]:
@@ -95,16 +128,11 @@ def finalize_outcome(device, record, expected, latest, *, inventory_stamp):
             key = action["request"]["id"]
             require(key in outcome["conflicts"], "conflict_index_mismatch")
             del outcome["conflicts"][key]
-        for name, versions in record["plan"]["conflicts"].items():
-            key = digest(canonical([record["id"], name]))
-            outcome["conflicts"][key] = {
-                "id": key, "origin": record["id"], "name": name, "versions": versions,
-                "device": device.name, "game": PurePosixPath(name).stem,
-                "scope": read(device / "scope"), "generation": record["head"]["generation"],
-            }
-    outcome.update(last={"id": record["id"], "generation": expected["generation"],
-                         "snapshot": expected["transaction"]},
-                   inventory=inventory_stamp, resync=expected != latest)
+        outcome["conflicts"].update(record.get("conflict_details", {}))
+        outcome["last"] = {"id": record["id"], "generation": expected["generation"],
+                           "snapshot": expected["transaction"],
+                           "finished_at": datetime.now(timezone.utc).isoformat()}
+    outcome.update(inventory=inventory_stamp, resync=expected != latest)
     save(device / "outcome", outcome)
 
 
@@ -114,13 +142,8 @@ def conflict_history(device):
         record = read(folder / "journal")
         if record["phase"] != "complete" or not record["finalized"]:
             continue
-        for name, versions in record["plan"]["conflicts"].items():
-            key = digest(canonical([record["id"], name]))
-            result.setdefault(key, {}).update(id=key, origin=record["id"], name=name,
-                                             versions=versions, device=device.name,
-                                             game=PurePosixPath(name).stem,
-                                             scope=read(device / "scope"),
-                                             generation=record["head"]["generation"])
+        for key, details in record.get("conflict_details", {}).items():
+            result.setdefault(key, {}).update(details)
         action = record.get("action")
         if action and action["request"]["kind"] == "resolve":
             result.setdefault(action["request"]["id"], {}).update(

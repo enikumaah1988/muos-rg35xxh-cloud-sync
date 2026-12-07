@@ -6,7 +6,7 @@ from pathlib import Path
 import signal
 
 from cloud_sync import SyncError
-from sync_lab import advance, device_path, inspect_handoff, prepare
+from sync_lab import advance, device_path, inspect_handoff, journals, prepare
 from sync_lab_actions import conflict_history, indexed
 from sync_lab_game import game_session, game_status
 from sync_lab_storage import lock, read, require
@@ -16,7 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("device")
-    parser.add_argument("action", choices=("prepare", "apply", "recover", "game", "status", "conflicts", "history", "resolve", "restore", "handoff-inspect"))
+    parser.add_argument("action", choices=("prepare", "apply", "recover", "game", "status", "conflicts", "history", "resolve", "restore", "handoff-inspect", "audit"))
     parser.add_argument("--rclone", type=Path)
     parser.add_argument("--pause")
     parser.add_argument("--transaction")
@@ -47,8 +47,13 @@ def main():
                            "sha256": args.sha256}
             result = prepare(args.root, args.device, checkpoint=checkpoint, online=not args.offline,
                              request=request, confirm=args.confirm)
+        elif args.action == "audit":
+            device = device_path(args.root, args.device)
+            with lock(device / "gate"):
+                pending, _ = journals(device)
+                result = {"pending": pending.name if pending else None}
         elif args.action == "handoff-inspect":
-            result = inspect_handoff(args.root, details=True)
+            result = "offline" if args.offline else inspect_handoff(args.root, details=True)
         elif args.action == "status":
             result = game_status(args.root, args.device, online=not args.offline, verify=args.verify)
         elif args.action in {"conflicts", "history"}:
@@ -77,7 +82,7 @@ def main():
             if args.rclone is None:
                 parser.error("--rclone が必要です")
             result = advance(args.root, args.device, args.rclone, recover=args.action == "recover",
-                             checkpoint=checkpoint, transaction_id=args.transaction)
+                             checkpoint=checkpoint, transaction_id=args.transaction, online=not args.offline)
         print(json.dumps(result, ensure_ascii=False) if isinstance(result, (list, dict)) else result)
     except (SyncError, OSError) as error:
         parser.exit(2, f"{error}\n")
