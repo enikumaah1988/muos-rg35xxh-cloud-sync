@@ -1,0 +1,17 @@
+{
+  "profile_schema": 1,
+  "device_id": "dummy-device",
+  "model_id": "rg35xxh",
+  "group_id": "dummy-group",
+  "enabled_scopes": [],
+  "automatic_before_game": false,
+  "automatic_after_game": false,
+  "areas": {
+    "management": null,
+    "game": null,
+    "staging": null,
+    "archive": null,
+    "shared": null,
+    "evidence": null
+  }
+}
