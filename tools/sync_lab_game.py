@@ -9,6 +9,7 @@ import time
 
 from cloud_sync import SyncError
 
+from cloud_shared import listed_head
 from sync_lab import check_snapshot, cloud_head, device_path, guard_pending, journals
 from sync_lab_actions import fingerprint, indexed
 from sync_lab_storage import inventory, lock, read, require, save
@@ -40,12 +41,13 @@ def status_locked(device, online, *, verify=False, transport=None):
     if online:
         cloud = device.parent.parent / "cloud"
         with lock(cloud / "gate"):
-            head = cloud_head(cloud)
-            if transport:
-                transport.inspect(cloud, head)
+            head = listed_head(transport) if transport else cloud_head(cloud)
             cloud_snapshot = head["snapshot"]
             if verify:
-                check_snapshot(cloud, cloud_snapshot)
+                if transport:
+                    transport.verify_snapshot(cloud_snapshot)
+                else:
+                    check_snapshot(cloud, cloud_snapshot)
             if head["pending"]:
                 recovery = True
     resync = outcome["resync"] or (cloud_snapshot is not None and cloud_snapshot != baseline)

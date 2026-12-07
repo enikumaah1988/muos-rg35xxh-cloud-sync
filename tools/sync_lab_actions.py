@@ -87,14 +87,16 @@ def fingerprint(root):
     return result
 
 
-def conflict_details(device, cloud, transaction, record):
+def conflict_details(device, adapter, transaction, record):
     scope = record["scope"]
     shared = record["head"]["transaction"]
     source = None
     if shared:
-        path = cloud.parent / "evidence" / shared / "manifest"
-        if path.exists():
-            source = read(path)
+        try:
+            source = adapter.evidence(shared, record["head"])
+        except (SyncError, OSError):
+            # 取得元を証明できない場合は未取得とする。
+            pass
     result = {}
     for name, versions in record["plan"]["conflicts"].items():
         key = digest(canonical([record["id"], name]))

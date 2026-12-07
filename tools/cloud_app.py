@@ -5,10 +5,10 @@ import threading
 
 from cloud_adapters import LabStorage, MockDrive, SharedAdapter, StorageAdapter
 from cloud_sync import KINDS, SyncError, check_id
-from sync_lab import advance, create_lab, device_path, prepare, register
+from sync_lab import advance, create_lab, device_path, guard_pending, prepare, register
 from sync_lab_actions import find_archive, indexed
 from sync_lab_game import game_status
-from sync_lab_storage import canonical, digest, inventory, read, require, save, write_tree
+from sync_lab_storage import canonical, digest, inventory, lock, read, require, save, write_tree
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,7 @@ class Scope:
         for value in (self.system, self.core, self.game_id, self.compatibility):
             check_id(value)
         require(self.kind in KINDS, "invalid_kind")
+        require(type(self.compatibility_verified) is bool, "compatibility_unverified")
 
     @property
     def id(self):
@@ -46,10 +47,9 @@ class CloudApp:
         require(len({key[:20] for key in self.scopes}) == len(self.scopes), "scope_path_collision")
         self.profile_path = root / "profile"
         if not self.profile_path.exists():
+            require(not any(root.glob("s-*")), "profile_invalid")
             save(self.profile_path, {"device": device, "model": model, "group": group, "enabled": []})
-        profile = read(self.profile_path)
-        require((profile["device"], profile["model"], profile["group"]) == (device, model, group),
-                "profile_identity_changed")
+        self.profile()
         self.adapters: dict[str, SharedAdapter] = {}
         self.storages: dict[str, StorageAdapter] = {}
         for key, scope in self.scopes.items():
@@ -76,8 +76,29 @@ class CloudApp:
         return scope.allowed and not (self.model == "rg35xxh" and scope.kind == "rom"
                                       and scope.system in {"ps2", "nds"})
 
+    def profile(self):
+        profile = read(self.profile_path)
+        require(isinstance(profile, dict) and
+                (profile.get("device"), profile.get("model"), profile.get("group"))
+                == (self.device, self.model, self.group), "profile_identity_changed")
+        ranges = profile.get("enabled")
+        require(isinstance(ranges, list) and all(isinstance(key, str) and key in self.scopes for key in ranges)
+                and len(ranges) == len(set(ranges)), "profile_invalid")
+        return profile
+
     def enabled(self, key):
-        return key in read(self.profile_path)["enabled"]
+        return key in self.profile()["enabled"]
+
+    def authorize(self, key):
+        require(self.enabled(key), "scope_disabled")
+        scope = self.scopes[key]
+        require(self.allowed(scope), "compatibility_unverified")
+        stored = read(device_path(self.location(key), self.device) / "scope")
+        current = asdict(scope)
+        fields = ("system", "core", "kind", "game_id", "compatibility", "compatibility_verified")
+        require(isinstance(stored, dict) and stored.get("id") == key and stored.get("group") == self.group
+                and type(stored.get("compatibility_verified")) is bool
+                and all(stored.get(field) == current[field] for field in fields), "compatibility_changed")
 
     def idle(self):
         require(self.worker is None or not self.worker.is_alive(), "busy")
@@ -85,9 +106,10 @@ class CloudApp:
     def toggle(self, key):
         with self.lock:
             self.idle()
-            require(key in self.scopes and self.allowed(self.scopes[key]), "compatibility_unverified")
-            profile = read(self.profile_path)
+            profile = self.profile()
             keys = set(profile["enabled"])
+            require(key in self.scopes and (key in keys or self.allowed(self.scopes[key])),
+                    "compatibility_unverified")
             keys.symmetric_difference_update({key})
             save(self.profile_path, {**profile, "enabled": sorted(keys)})
 
@@ -95,6 +117,20 @@ class CloudApp:
         with self.lock:
             self.idle()
             self.online = bool(online)
+
+    def request_stop(self):
+        with self.lock:
+            if not self.job or not self.job["running"]:
+                return "already_finished"
+            self.cancel.set()
+            self.job["stop_state"] = "stop_requested"
+            return "stop_requested"
+
+    def shutdown(self, seconds):
+        self.request_stop()
+        if self.worker:
+            self.worker.join(seconds)
+        return self.worker is None or not self.worker.is_alive()
 
     def state(self):
         with self.lock:
@@ -123,16 +159,37 @@ class CloudApp:
             self.idle()
             root = self.location(key)
             device = device_path(root, self.device)
-            result = set()
+            result = {}
             for folder in (device / "transactions").iterdir():
                 record = read(folder / "journal")
                 if record["phase"] != "complete" or not record["finalized"]:
                     continue
                 for name, entries in record["plan"]["keep"].items():
                     for item in entries.values():
+                        content = item["sha256"]
                         if item["category"] != "official":
-                            result.add((folder.name, name, item["sha256"]))
-            return [{"origin": origin, "name": name, "sha256": content} for origin, name, content in sorted(result)]
+                            identity = (folder.name, name, content)
+                            if identity not in result:
+                                result[identity] = {"origin": folder.name, "name": name, "sha256": content,
+                                                    **self.archive_metadata(device, folder.name, name, content)}
+            return sorted(result.values(), key=lambda item: (item["observed_at"] or "", item["origin"]),
+                          reverse=True)
+
+    def archive_metadata(self, device, origin, name, content):
+        record = read(device / "transactions" / origin / "journal")
+        metadata = {"observed_at": record.get("observed_at"), "observed_device": None,
+                    "archive_verified": False, "size": None}
+        for conflict in record.get("conflict_details", {}).values():
+            if conflict["name"] == name:
+                for version in conflict["version_details"].values():
+                    if version["sha256"] == content:
+                        metadata.update(version)
+        try:
+            path = find_archive(device, origin, name, content)
+            metadata.update(archive_verified=True, size=path.stat().st_size)
+        except (SyncError, OSError):
+            metadata.update(archive_verified=False, size=None)
+        return metadata
 
     def conflict(self, key, conflict_id):
         with self.lock:
@@ -155,21 +212,35 @@ class CloudApp:
     def preview_action(self, key, request):
         with self.lock:
             self.idle()
-            require(self.enabled(key), "scope_disabled")
-            return prepare(self.location(key), self.device, online=self.online, request=request,
-                           transport=self.adapters[key])
+            self.authorize(key)
+            location = self.location(key)
+            result = prepare(location, self.device, online=self.online, request=request,
+                             transport=self.adapters[key])
+            if not isinstance(result, dict):
+                return result
+            device = device_path(location, self.device)
+            selected = result["sha256"]
+            local = device / "files" / result["name"]
+            return {**result, "scope_info": asdict(self.scopes[key]),
+                    "selected": self.archive_metadata(device, result["origin"], result["name"], selected)
+                    if selected else None,
+                    "current_local_size": local.stat().st_size if result["current_local"] else None,
+                    "current_remote_size": self.adapters[key].object_source(result["current_remote"]).stat().st_size
+                    if result["current_remote"] else None}
 
     def start(self, key, mode, *, request=None, token=None):
         with self.lock:
             self.idle()
             require(mode in {"sync", "recover", "resolve", "restore"}, "invalid_action")
             location = self.location(key)
-            require(mode == "recover" or self.enabled(key), "scope_disabled")
+            if mode != "recover":
+                self.authorize(key)
             require(mode not in {"resolve", "restore"} or (
                 isinstance(request, dict) and request.get("kind") == mode and token
             ), "confirmation_required")
             self.cancel.clear()
-            self.job = {"running": self.online, "phase": "prepare", "result": None, "scope": key}
+            self.job = {"running": self.online, "phase": "prepare", "result": None, "scope": key,
+                        "stop_state": "running" if self.online else "complete"}
             if not self.online:
                 self.job["result"] = "offline"
                 return dict(self.job)
@@ -179,12 +250,20 @@ class CloudApp:
                     self.job["phase"] = phase
                 require(not self.cancel.is_set(), "interrupted")
 
+            def transfer(pid):
+                if pid is not None:
+                    with self.lock:
+                        self.job["phase"] = "transferring"
+
             def run():
-                result = "unknown"
+                result = "internal_error"
+                stop_state = "complete"
                 try:
                     adapter = self.adapters[key]
                     require(all(area.readable and area.writable for area in self.storage(key).values()),
                             "storage_unavailable")
+                    if mode != "recover":
+                        self.authorize(key)
                     if mode == "recover":
                         operation = None
                     elif request is not None:
@@ -195,14 +274,25 @@ class CloudApp:
                     result = operation
                     if mode == "recover" or isinstance(operation, str) and len(operation) == 32:
                         result = advance(location, self.device, self.rclone, recover=mode == "recover",
-                                         transport=adapter, checkpoint=mark)
+                                         transport=adapter, checkpoint=mark, storage=self.storages[key],
+                                         authorize=(lambda: self.authorize(key)) if mode != "recover" else None,
+                                         cancel=self.cancel, transfer_observer=transfer)
                 except (SyncError, OSError) as error:
                     result = str(error) if isinstance(error, SyncError) else "filesystem_error"
+                    if result in {"interrupted", "transfer_stopped"}:
+                        try:
+                            device = device_path(location, self.device)
+                            with lock(device / "gate"):
+                                pending = guard_pending(device) is not None
+                        except (SyncError, OSError):
+                            pending = True
+                        stop_state = "recovery_wait" if pending else "stopped"
                 finally:
                     with self.lock:
-                        self.job.update(running=False, result=result)
+                        self.job.update(running=False, result=result, stop_state=stop_state,
+                                        transfer_stop_confirmed=result == "transfer_stopped")
 
-            self.worker = threading.Thread(target=run)
+            self.worker = threading.Thread(target=run, daemon=True)
             self.worker.start()
             return dict(self.job)
 
@@ -215,6 +305,8 @@ def demo_app(root: Path, rclone: Path):
     title = "星を巡る長い旅の記憶と帰還の物語　架空ゲーム完全版"
     scopes = [Scope("snes", "snes9x", kind, "dummy-game", "dummy-format-v1", title, True)
               for kind in ("save", "rom", "state", "settings", "metadata")]
+    scopes += [Scope("snes", "snes9x", "save", "dummy-game", "dummy-format-v2", title, True),
+               Scope("snes", "snes9x", "save", "dummy-moon", "dummy-format-v1", "月面の架空探検", True)]
     app = CloudApp(root, rclone, scopes)
     key = scopes[0].id
     location = app.location(key)

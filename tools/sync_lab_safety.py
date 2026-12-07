@@ -11,12 +11,31 @@ def retained_versions(record):
             for entry in entries.values() if entry["category"] != "official"}
 
 
-def capacity_plan(device, cloud, transaction, record, expected, source_for, object_path,
-                  limits=None, archive_limit=None, stage_limit=None):
+def storage_paths(device, cloud):
+    return {"management": device, "game": device / "files", "archive": device / "transactions",
+            "staging": cloud.parent / "staging", "shared": cloud, "evidence": cloud.parent / "evidence"}
+
+
+def checked_areas(device, cloud, storage):
+    if storage is None:
+        return None
+    areas = storage.areas()
+    for role, path in storage_paths(device, cloud).items():
+        require(role in areas, "storage_layout_mismatch")
+        area = areas[role]
+        require(area.path == path and area.medium_id == f"linux:{path.stat().st_dev}",
+                "storage_layout_mismatch")
+        require(area.readable and area.writable and area.persistent
+                and area.atomic_replace_on_same_medium, "storage_unavailable")
+    return areas
+
+
+def capacity_plan(device, cloud, transaction, record, expected, source_for, shared,
+                  limits=None, archive_limit=None, stage_limit=None, storage=None):
     local = record["before"]["local"]
     remote = record["before"]["remote"]
     versions = retained_versions(record)
-    sizes = {content: source_for(device, cloud, record, name, content).stat().st_size
+    sizes = {content: source_for(name, content).stat().st_size
              for content, name in versions.items()}
     archived = sum(sizes.values())
     stage = local_writes = 0
@@ -24,11 +43,11 @@ def capacity_plan(device, cloud, transaction, record, expected, source_for, obje
     for name, content in expected["files"].items():
         if local.get(name) == remote.get(name) == content:
             continue
-        size = source_for(device, cloud, record, name, content).stat().st_size
+        size = source_for(name, content).stat().st_size
         stage += 2 * size
         if local.get(name) != content:
             local_writes += size
-        if not object_path(cloud, content).exists():
+        if not shared.has_object(content):
             new_objects[content] = size
     require(archive_limit is None or archived <= archive_limit, "archive_full")
     require(stage_limit is None or stage <= stage_limit, "stage_full")
@@ -48,16 +67,22 @@ def capacity_plan(device, cloud, transaction, record, expected, source_for, obje
             "work": stage + metadata,
             "shared": sum(new_objects.values()) + metadata,
             "evidence": archived + metadata}
-    paths = {"local": transaction, "work": cloud.parent / "staging", "shared": cloud,
-             "evidence": cloud.parent / "evidence"}
+    demands = {"management": metadata, "game": local_writes, "archive": archived,
+               "staging": need["work"], "shared": need["shared"], "evidence": need["evidence"]}
+    areas = checked_areas(device, cloud, storage)
     volumes = defaultdict(int)
     free = {}
-    for area, path in paths.items():
+    for role, path in storage_paths(device, cloud).items():
         filesystem = path.stat().st_dev
-        volumes[filesystem] += need[area]
-        free[filesystem] = shutil.disk_usage(path).free
-        if limits is not None and area in limits:
-            require(need[area] <= limits[area], "capacity_" + area)
+        available = shutil.disk_usage(path).free
+        if areas is not None:
+            area = areas[role]
+            available = min(available, area.free_bytes)
+        volumes[filesystem] += demands[role]
+        free[filesystem] = min(free.get(filesystem, available), available)
+    for role, required in need.items():
+        if limits is not None and role in limits:
+            require(required <= limits[role], "capacity_" + role)
     for filesystem, bytes_needed in volumes.items():
         require(bytes_needed <= free[filesystem], f"capacity_filesystem:{bytes_needed}:{free[filesystem]}")
     return {"required": need, "free_by_filesystem": {str(key): value for key, value in free.items()},

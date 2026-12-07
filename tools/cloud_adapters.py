@@ -7,7 +7,8 @@ import shutil
 from typing import Protocol
 
 from cloud_sync import validate_names
-from sync_lab import cloud_head, inspect_handoff
+from cloud_shared import LocalShared, SharedAdapter
+from sync_lab import inspect_handoff
 from sync_lab_storage import read, require, save
 
 
@@ -25,15 +26,6 @@ class Area:
 
 class StorageAdapter(Protocol):
     def areas(self) -> dict[str, Area]: ...
-
-
-class SharedAdapter(Protocol):
-    def inspect(self, cloud, head): ...
-    def before_transfer(self, cloud, record): ...
-    def before_publish(self, cloud, record): ...
-    def after_object(self): ...
-    def after_publish(self): ...
-    def handoff(self): ...
 
 
 class LabStorage:
@@ -54,10 +46,11 @@ class LabStorage:
         return result
 
 
-class MockDrive:
+class MockDrive(LocalShared):
     """OAuth・通信を行わず、共有端点で起きる応答を再現する。"""
 
     def __init__(self, root, group, scope_id):
+        super().__init__(root / "cloud")
         self.root = root
         self.root_id = f"mock:{group}:{scope_id}"
         binding = root / "mock-root"
@@ -71,6 +64,13 @@ class MockDrive:
     def access(self):
         require(read(self.root / "mock-root") == self.root_id, "drive_root_changed")
         require(self.auth == "valid", "drive_auth_" + self.auth)
+
+    def head(self):
+        self.access()
+        return super().head()
+
+    def listing(self, head):
+        return self.inspect(self.cloud, head)
 
     def inspect(self, cloud, head):
         self.access()
@@ -88,6 +88,11 @@ class MockDrive:
         return {"root_id": self.root_id, "generation": head["snapshot"]["generation"],
                 "complete": True, "objects": result}
 
+    def begin_transfer(self, record, publishes):
+        self.before_transfer(self.cloud, record)
+        if publishes:
+            self.before_publish(self.cloud, record)
+
     def before_transfer(self, cloud, record):
         self.access()
         require(self.fault != "disconnect" or record["plan"]["winners"] != record["head"]["files"],
@@ -95,16 +100,30 @@ class MockDrive:
 
     def before_publish(self, cloud, record):
         self.access()
-        require(cloud_head(cloud) == {"snapshot": record["head"], "pending": None},
+        require(self.head() == {"snapshot": record["head"], "pending": None},
                 "drive_generation_changed")
         required = record["capacity"]["required"]["shared"]
         require(self.quota_available is None or required <= self.quota_available,
                 f"drive_quota:{required}")
 
-    def after_object(self):
-        require(self.fault != "disconnect", "drive_interrupted")
+    def object_source(self, content):
+        self.access()
+        return super().object_source(content)
 
-    def after_publish(self):
+    def store_manifest(self, snapshot):
+        self.access()
+        return super().store_manifest(snapshot)
+
+    def transfer(self, content, source):
+        self.access()
+        copied = super().transfer(content, source)
+        if copied:
+            require(self.fault != "disconnect", "drive_interrupted")
+        return copied
+
+    def publish(self, expected, snapshot, operation, checkpoint):
+        self.access()
+        super().publish(expected, snapshot, operation, checkpoint)
         require(self.fault != "unknown", "drive_publication_unknown")
 
     def handoff(self):

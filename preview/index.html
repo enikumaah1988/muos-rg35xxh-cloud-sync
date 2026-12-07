@@ -20,7 +20,7 @@ small{color:var(--soft);font:inherit;font-size:13px}b{font-weight:650}
 .version strong{display:block;color:var(--mint);margin-bottom:4px}.version p{font-size:13px;margin:3px 0}
 button{width:100%;display:flex;justify-content:space-between;gap:12px;align-items:center;text-align:left;color:var(--ink);
 background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:8px 12px;margin-bottom:5px;font:inherit;cursor:pointer}
-button span{min-width:0;overflow-wrap:anywhere}button small{text-align:right;flex-shrink:0}
+button span{min-width:0;overflow-wrap:anywhere}button small{text-align:right;max-width:39%;overflow-wrap:anywhere}
 button:focus{outline:2px solid var(--mint);outline-offset:-2px;background:#233d42}
 button:disabled{opacity:.48;cursor:default}.warning{color:var(--gold)}code{overflow-wrap:anywhere;font:12px monospace}
 </style>
@@ -42,11 +42,23 @@ const messages = {
   resync_required:'最新世代への再同期が必要です', reconfirmation_required:'共有または現行版が変わりました。再確認してください',
   drive_interrupted:'通信中断・復旧待ち', drive_publication_unknown:'公開結果を確認できません。復旧で照合します',
   drive_auth_expired:'認証切れ・接続待ち', drive_list_incomplete:'共有一覧が未完了です',
-  drive_duplicate_name:'共有に同名ファイルがあります', recovery_required:'復旧待ち', interrupted:'中断・復旧待ち',
+  drive_list_mismatch:'共有一覧と公開世代が一致しません', drive_duplicate_name:'共有に同名ファイルがあります', recovery_required:'復旧待ち', interrupted:'中断・復旧待ち',
   busy:'処理中です', scope_disabled:'同期対象が無効です', unresolved_conflict:'未解決競合があります',
+  invalid_request:'入力形式を確認してください', not_found:'画面が見つかりません', internal_error:'内部処理を停止しました',
+  filesystem_error:'保存領域にアクセスできません', profile_invalid:'保存済みの同期対象が不正です',
+  profile_identity_changed:'端末または共有グループが変更されました', compatibility_changed:'互換性情報が変更されました',
+  compatibility_unverified:'互換性が確認できません', storage_layout_mismatch:'保存先と容量情報が一致しません',
+  storage_unavailable:'保存領域を使用できません', transfer_stopped:'転送の停止を確認しました',
+  already_finished:'処理は終了しています', no_transaction:'復旧する処理はありません',
+  unknown_archive:'指定された退避版が見つかりません', archive_not_committed:'退避版は確定していません',
+  content_changed:'ファイルの内容が変わりました。照合をやり直してください',
+  cloud_state_unknown:'共有の状態を確認できません。公開を停止しました',
+  already_complete:'前回の処理は完了済みです', historical_complete:'過去の処理は完了済みです',
+  replan:'共有世代が変わりました。同期計画を作り直してください',
+ stop_requested:'中断要求を受理しました',
   sync_other_files_first:'対象外の差分があります。先に通常同期を実行してください'
 };
-const phases = {prepare:'事前確認',planned:'同期計画を作成',archive_file:'旧版を退避',stage_file:'差分を準備',
+const phases = {transferring:'隔離領域を転送中',prepare:'事前確認',planned:'同期計画を作成',archive_file:'旧版を退避',stage_file:'差分を準備',
   stage_verified:'ステージを照合',evidence_verified:'保全資料を照合',generation_object:'共有ファイルを公開',
   after_cloud:'共有世代を確定',local_file:'端末ファイルを反映',before_baseline:'内容と保全を照合',
   before_local_clear:'完了記録を確定'};
@@ -93,7 +105,12 @@ async function refresh() {
   data = await response.json();
 }
 function scope(id) { return data.scopes.find(row => row.id===id); }
-function label(row) { return kindName[row.kind]; }
+function label(row) { return kindName[row.kind]+' ／ '+row.title; }
+function scopeHint(row) { return row.core+' ／ '+row.compatibility; }
+function archiveSummary(item) {
+  const when=item.observed_at?new Date(item.observed_at).toLocaleString('ja-JP'):'日時未取得';
+  return when+' ／ '+(item.observed_device||'端末未取得')+' ／ '+(item.size==null?'サイズ未取得':item.size+' B');
+}
 function rows() { return data.scopes.filter(row => row.enabled); }
 function stateText(row) {
   const s = row.status;
@@ -114,7 +131,7 @@ async function start(id, mode, selection, token) {
 function pick(title, choices, fn) {
   element('h1',title);
   if (!choices.length) element('p','対象がありません。同期対象を有効にしてください。');
-  for (const row of choices) button(label(row),()=>fn(row),stateText(row));
+  for (const row of choices) button(label(row),()=>fn(row),scopeHint(row)+' ／ '+stateText(row));
 }
 async function previewAction(id, selection) {
   const selectionView=await post('preview',{scope:id,selection});
@@ -148,7 +165,7 @@ function draw() {
     element('h1','同期対象');
     for (const row of data.scopes) button(label(row),async()=>{
       await post('toggle',{scope:row.id}); await refresh();
-    },row.allowed?(row.enabled?'有効':'無効'):'互換性未確認',!row.allowed);
+    },scopeHint(row)+' ／ '+(row.allowed?(row.enabled?'有効':'無効'):'互換性未確認'),!row.allowed);
   } else if (view.name==='sync' || view.name==='recovery' || view.name==='restore') {
     const key=view.name;
     pick({sync:'今すぐ同期',recovery:'エラー・復旧',restore:'旧版復元'}[key],
@@ -167,7 +184,11 @@ function draw() {
     const job=data.job;
     element('h1',job?.running?'同期処理中':'同期結果');
     element('p',job?.running?(phases[job.phase]||'照合中'):message(job?.result));
-    if(job?.running) button('中断を要求',()=>post('stop'));
+    if(job?.stop_state==='stop_requested') element('p','中断要求を受理しました。安全な停止点を待っています。');
+    if(job?.stop_state==='recovery_wait') element('p','復旧待ち。保全資料を維持しています。');
+    if(job?.running) button('中断を要求',async()=>{
+      await post('stop'); await refresh();
+    },'',job.stop_state==='stop_requested');
     else button('ホームに戻る',()=>{pages.splice(1);});
   } else if (view.name==='settings') {
     element('h1','設定');
@@ -202,16 +223,34 @@ function draw() {
   } else if(view.name==='archives') {
     element('h1','復元できる旧版');
     if(!view.items.length) element('p','復元できる旧版はありません。');
-    for(const item of view.items) button(item.name,()=>previewAction(view.id,{kind:'restore',...item}),item.sha256.slice(0,12));
+    const row=scope(view.id);
+    if(row) element('p',label(row)+' ／ '+scopeHint(row));
+    for(const item of view.items) button(item.name+' ／ '+archiveSummary(item),()=>previewAction(view.id,{
+      kind:'restore',origin:item.origin,name:item.name,sha256:item.sha256
+    }),item.archive_verified?'退避照合済み':'退避照合失敗',!item.archive_verified);
   } else if(view.name==='confirmation') {
-    const v=view.selectionView;
+    const v=view.selectionView, info=v.scope_info;
     element('h1',view.selection.kind==='restore'?'復元前確認':'採用前確認');
+    element('p',label(info)+' ／ '+scopeHint(info));
     element('p',`対象 ${v.name} ／ 共有世代 ${v.shared_generation}`);
-    const box=element('div','',screen,'version');
-    for(const [title,value] of [['採用版',v.sha256],['現在の端末版',v.current_local],['現在の共有版',v.current_remote]]) {
-      element('p',title,box);element('code',value||'該当なし',box);
+    if(v.selected) {
+      element('p','採用版　'+(view.selection.kind==='restore'?'選択した旧版':view.selection.choice==='local'?'端末版':'共有版'));
+      element('p',archiveSummary(v.selected)+' ／ '+(v.selected.archive_verified?'退避照合済み':'退避照合失敗'));
+      const short = (hash,size) => !hash ? '該当なし' : (size==null ? 'サイズ未取得' : size+' B')
+        + (hash===v.sha256 ? '（採用版と同じ）' : '（上書き対象）');
+      element('p','現行　端末版 '+short(v.current_local,v.current_local_size)
+        +' ／ 共有版 '+short(v.current_remote,v.current_remote_size));
+      element('p','上書き対象の現行版は、反映前に保全します。');
+    } else {
+      element('p','保留を確定します。現行版は変更しません。');
     }
-    button('確認して実行',()=>start(view.id,view.selection.kind,view.selection,v.confirmation));
+    button('確認して実行',()=>start(view.id,view.selection.kind,view.selection,v.confirmation),
+      '',Boolean(v.selected&&!v.selected.archive_verified));
+    const box=element('div','',screen,'version');
+    for(const [title,value,size] of [['採用版',v.sha256,v.selected?.size],['現在の端末版',v.current_local,v.current_local_size],['現在の共有版',v.current_remote,v.current_remote_size]]) {
+      element('p',title+' ／ '+(value?(size==null?'サイズ未取得':size+' B'):'該当なし'),box);
+      if(value) element('code',value,box);
+    }
   }
   const buttons=screen.querySelectorAll('button:not(:disabled)');
   buttons[Math.max(0,Math.min(focused,buttons.length-1))]?.focus({preventScroll:true});

@@ -11,7 +11,8 @@ from cloud_sync import SyncError, choose_version, validate_names
 from sync_lab_actions import (
     action_details, apply_choice, confirmation, conflict_details, finalize_outcome, find_archive, indexed, fingerprint,
 )
-from sync_lab_safety import capacity_plan, evidence_record, preserve_evidence, verify_evidence
+from sync_lab_safety import capacity_plan, checked_areas, evidence_record
+from cloud_shared import LocalShared, listed_head
 from sync_lab_storage import (
     check_file, copy_tree, directory, flush_dir, inventory, lock, new_dir, read, require, save,
 )
@@ -76,25 +77,15 @@ def register(root, name, *, scope=None):
 
 
 def cloud_head(cloud):
-    return read(cloud / "head")
+    return LocalShared(cloud).head()
 
 
 def object_path(cloud, content):
-    require(re.fullmatch(r"[0-9a-f]{64}", content), "invalid_digest")
-    return directory(cloud / "objects") / content
+    return LocalShared(cloud).object_path(content)
 
 
 def check_snapshot(cloud, snapshot):
-    if snapshot == EMPTY:
-        return
-    operation = snapshot["transaction"]
-    require(re.fullmatch(r"[0-9a-f]{32}", operation), "invalid_generation")
-    require(read(directory(cloud / "generations") / operation) == snapshot, "cloud_integrity")
-    for content in set(snapshot["files"].values()):
-        try:
-            check_file(object_path(cloud, content), content)
-        except (SyncError, OSError) as error:
-            raise SyncError("cloud_integrity") from error
+    LocalShared(cloud).verify_snapshot(snapshot)
 
 
 def directory_stamp(device):
@@ -191,7 +182,8 @@ def snapshot(record):
             "transaction": record["id"], "files": winners}
 
 
-def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
+def finish_start(device, cloud, intent, checkpoint, transaction_id=None, shared=None):
+    shared = shared or LocalShared(cloud)
     require(isinstance(intent, dict) and isinstance(intent.get("record"), dict)
             and isinstance(intent.get("sealed"), bool), "invalid_start")
     record = intent["record"]
@@ -205,16 +197,16 @@ def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
     require(guard["operation"] in (None, operation), "invalid_guard")
     pending = read(device / "pending")
     require(pending in (None, operation), "start_pending_mismatch")
-    head = cloud_head(cloud)
+    head = shared.head()
     require(head["pending"] != operation and head["snapshot"]["transaction"] != operation
-            and not (cloud / "generations" / operation).exists(), "start_publication_unknown")
+            and not shared.has_manifest(operation), "start_publication_unknown")
     require(head["pending"] is None, "cloud_recovery_required")
     require(read(device / "baseline") == record["baseline_before"], "baseline_changed")
-    check_snapshot(cloud, head["snapshot"])
+    shared.verify_snapshot(head["snapshot"])
     if head["snapshot"] != record["head"]:
         require(head["snapshot"]["generation"] > record["head"]["generation"], "start_generation_changed")
-        check_snapshot(cloud, record["head"])
-    check_snapshot(cloud, record["baseline_before"])
+        shared.verify_snapshot(record["head"])
+    shared.verify_snapshot(record["baseline_before"])
     require(inventory(device / "files") == record["before"]["local"], "start_local_changed")
     if pending is None:
         save(device / "pending", operation)
@@ -250,15 +242,14 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None,
             return "disabled"
         require(read(device / "game")["settled"], "save_unsettled")
         require(guard_pending(device) is None, "recovery_required")
-        head = cloud_head(cloud)
-        if transport:
-            transport.inspect(cloud, head)
+        adapter = transport or LocalShared(cloud)
+        head = listed_head(adapter)
         require(head["pending"] is None, "cloud_recovery_required")
         shared = head["snapshot"]
         baseline = read(device / "baseline")
-        check_snapshot(cloud, shared)
+        adapter.verify_snapshot(shared)
         if baseline != shared:
-            check_snapshot(cloud, baseline)
+            adapter.verify_snapshot(baseline)
         before = {"local": inventory(device / "files"), "remote": shared["files"],
                   "baseline": baseline["files"]}
         action = None
@@ -288,7 +279,7 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None, request=None,
         intent = {"record": record, "sealed": False}
         save(device / "start", intent, hook=lambda step: checkpoint("start_intent_" + step))
         checkpoint("start_intent")
-        transaction, record = finish_start(device, cloud, intent, checkpoint)
+        transaction, record = finish_start(device, cloud, intent, checkpoint, shared=adapter)
         checkpoint("preflight")
         phase(transaction, record, "planned", plan=plan(before, action))
         checkpoint("planned")
@@ -307,9 +298,9 @@ def allowed_local(device, record, *, published):
         require(content in (before.get(name), winners[name]), "local_changed")
 
 
-def source_for(device, cloud, record, name, content):
+def source_for(device, shared, record, name, content):
     if content in (record["before"]["remote"].get(name), record["before"]["baseline"].get(name)):
-        return object_path(cloud, content)
+        return shared.object_source(content)
     if content == record["before"]["local"].get(name):
         return device / "files" / name
     action = record.get("action")
@@ -317,7 +308,7 @@ def source_for(device, cloud, record, name, content):
     return find_archive(device, action["origin"], name, content)
 
 
-def archive_versions(device, cloud, transaction, record, limit, checkpoint):
+def archive_versions(device, shared, transaction, record, limit, checkpoint):
     path = transaction / "archive"
     total, copied = 0, 0
     seen = set()
@@ -327,7 +318,7 @@ def archive_versions(device, cloud, transaction, record, limit, checkpoint):
             if entry["category"] == "official" or content in seen:
                 continue
             seen.add(content)
-            source = source_for(device, cloud, record, name, content)
+            source = source_for(device, shared, record, name, content)
             total += source.stat().st_size
             require(limit is None or total <= limit, "archive_full")
             if not path.exists():
@@ -347,7 +338,7 @@ def changes(record):
             if content != before["local"].get(name) or content != before["remote"].get(name)}
 
 
-def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fds, transfer_observer):
+def stage(device, cloud, shared, transaction, record, rclone, limit, checkpoint, pass_fds, transfer_observer, cancel):
     delta = changes(record)
     if not delta:
         return None, 0
@@ -360,7 +351,7 @@ def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fd
     config.touch()
     total = 0
     for name, content in delta.items():
-        source = source_for(device, cloud, record, name, content)
+        source = source_for(device, shared, record, name, content)
         total += 2 * source.stat().st_size
         require(limit is None or total <= limit, "stage_full")
         origin = left if record["before"]["local"].get(name) == content else right
@@ -376,6 +367,17 @@ def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fd
         if transfer_observer:
             transfer_observer(process.pid)
         try:
+            if cancel is not None:
+                while process.poll() is None:
+                    if cancel.wait(0.05):
+                        process.terminate()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            # flock は子の終了が確認されるまで維持する。
+                            process.wait()
+                        raise SyncError("transfer_stopped")
             require(process.wait() == 0, "bisync_failed")
         finally:
             if transfer_observer:
@@ -400,29 +402,22 @@ def verify_preservation(transaction, record):
                 check_file(directory(transaction / "archive") / content, content)
 
 
-def publish_cloud(cloud, transaction, record, stage_root, checkpoint, transport):
+def publish_cloud(shared, transaction, record, stage_root, checkpoint, authorize):
     next_snapshot = snapshot(record)
     if next_snapshot == record["head"]:
         return 0
-    if transport:
-        transport.before_publish(cloud, record)
     copied = 0
     for name, content in next_snapshot["files"].items():
-        obj = object_path(cloud, content)
-        if obj.exists():
-            check_file(obj, content)
-        else:
-            copied += copy_tree(obj.parent, content, stage_root / name, content)
+        # 共有に存在する内容は照合する。存在しない内容だけを転送する。
+        size = shared.transfer(content, stage_root / name)
+        copied += size
+        if size:
             checkpoint("generation_object")
-            if transport:
-                transport.after_object()
-    save(directory(cloud / "generations") / transaction.name, next_snapshot)
+    shared.store_manifest(next_snapshot)
     checkpoint("generation_manifest")
-    check_snapshot(cloud, next_snapshot)
-    save(cloud / "head", {"snapshot": next_snapshot, "pending": transaction.name})
-    checkpoint("after_cloud")
-    if transport:
-        transport.after_publish()
+    if authorize:
+        authorize()
+    shared.publish(record["head"], next_snapshot, transaction.name, checkpoint)
     return copied
 
 
@@ -436,27 +431,22 @@ def clean_staging(cloud, record):
             flush_dir(staging)
 
 
-def clear_cloud_pending(cloud, transaction):
-    head = cloud_head(cloud)
-    if head["pending"] == transaction.name:
-        save(cloud / "head", {**head, "pending": None})
-
-
 def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limit=None,
             checkpoint=lambda _: None, transaction_id=None, capacity_limits=None, transfer_observer=None,
-            online=True, transport=None):
+            online=True, transport=None, storage=None, authorize=None, cancel=None):
     if not online:
         return "offline"
     device = device_path(root, name)
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate") as device_fd, lock(cloud / "gate") as cloud_fd:
+        checked_areas(device, cloud, storage)
         require(read(device / "game")["settled"], "save_unsettled")
-        if transport:
-            transport.inspect(cloud, cloud_head(cloud))
+        shared = transport or LocalShared(cloud)
+        listed_head(shared)
         intent = read(device / "start")
         if intent is not None:
             require(recover, "start_recovery_required")
-            finish_start(device, cloud, intent, checkpoint, transaction_id)
+            finish_start(device, cloud, intent, checkpoint, transaction_id, shared)
         transaction, record = journals(device)
         if transaction_id is not None:
             require(re.fullmatch(r"[0-9a-f]{32}", transaction_id), "invalid_transaction")
@@ -466,11 +456,11 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
                 require(recover and completed["phase"] == "complete" and completed["finalized"],
                         "wrong_transaction")
                 expected = snapshot(completed)
-                check_snapshot(cloud, expected)
-                require(verify_evidence(cloud.parent, completed["id"], expected)
+                shared.verify_snapshot(expected)
+                require(shared.evidence(completed["id"], expected)
                         == evidence_record(device, completed, expected), "evidence_mismatch")
                 verify_preservation(previous, completed)
-                if snapshot(completed) == cloud_head(cloud)["snapshot"]:
+                if snapshot(completed) == shared.head()["snapshot"]:
                     return "already_complete"
                 return "historical_complete"
         require(transaction is not None, "no_transaction")
@@ -489,7 +479,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
         try:
             return resume(device, cloud, transaction, record, rclone, archive_limit,
                           stage_limit, checkpoint, (device_fd, cloud_fd), capacity_limits,
-                          transfer_observer, transport)
+                          transfer_observer, shared, storage, authorize, cancel)
         except (SyncError, OSError) as error:
             record["error"] = str(error) if isinstance(error, SyncError) else "filesystem_error"
             try:
@@ -500,16 +490,16 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
 
 
 def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limit,
-           checkpoint, pass_fds, capacity_limits, transfer_observer, transport):
+           checkpoint, pass_fds, capacity_limits, transfer_observer, shared, storage, authorize, cancel):
     current_phase = record["phase"]
-    head = cloud_head(cloud)
+    head = shared.head()
     if current_phase == "preflight":
         phase(transaction, record, "planned", plan=plan(record["before"], record.get("action")))
     require(record["plan"] == plan(record["before"], record.get("action")), "invalid_plan")
     expected = snapshot(record)
     shared_changed = expected != record["head"]
     before_publication = current_phase in {"preflight", "planned", "archived", "staged"}
-    already_published = shared_changed and head == {"snapshot": expected, "pending": transaction.name}
+    already_published = shared_changed and shared.reconcile(expected, transaction.name)
     require(current_phase == "complete" or not shared_changed and not before_publication
             or head["pending"] in (None, transaction.name), "cloud_recovery_required")
     baseline = read(device / "baseline")
@@ -518,7 +508,7 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
     ), "baseline_changed")
     if before_publication and head["snapshot"] != record["head"] and not already_published:
         require(head["snapshot"]["generation"] > record["head"]["generation"], "cloud_state_unknown")
-        check_snapshot(cloud, head["snapshot"])
+        shared.verify_snapshot(head["snapshot"])
         allowed_local(device, record, published=False)
         phase(transaction, record, "stale", finalized=True, error="generation_changed")
         clean_staging(cloud, record)
@@ -533,25 +523,27 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
             require(action_details(device, action["request"], record["head"], record["baseline_before"],
                                    record["before"]["local"]) == action, "reconfirmation_required")
         allowed_local(device, record, published=False)
-        check_snapshot(cloud, record["head"])
-        check_snapshot(cloud, record["baseline_before"])
-        capacity = capacity_plan(device, cloud, transaction, record, expected, source_for, object_path,
-                                 capacity_limits, archive_limit, stage_limit)
+        shared.verify_snapshot(record["head"])
+        shared.verify_snapshot(record["baseline_before"])
+        capacity = capacity_plan(device, cloud, transaction, record, expected,
+                                 lambda name, content: source_for(device, shared, record, name, content),
+                                 shared, capacity_limits, archive_limit, stage_limit, storage)
         phase(transaction, record, record["phase"], capacity=capacity)
-        archived = archive_versions(device, cloud, transaction, record, archive_limit, checkpoint)
+        archived = archive_versions(device, shared, transaction, record, archive_limit, checkpoint)
         verify_preservation(transaction, record)
         phase(transaction, record, "archived", archived_bytes=archived,
-              conflict_details=conflict_details(device, cloud, transaction, record))
-        stage_root, staged = stage(device, cloud, transaction, record, rclone, stage_limit,
-                                  checkpoint, pass_fds, transfer_observer)
-        protected = preserve_evidence(device, transaction, record, expected, checkpoint)
+              conflict_details=conflict_details(device, shared, transaction, record))
+        stage_root, staged = stage(device, cloud, shared, transaction, record, rclone, stage_limit,
+                                  checkpoint, pass_fds, transfer_observer, cancel)
+        protected = shared.preserve(device, transaction, record, expected, checkpoint)
         phase(transaction, record, "staged", staged_bytes=staged, evidence_bytes=protected)
-        if transport:
-            transport.before_transfer(cloud, record)
-        copied = publish_cloud(cloud, transaction, record, stage_root, checkpoint, transport)
+        shared.begin_transfer(record, expected != record["head"])
+        if authorize:
+            authorize()
+        copied = publish_cloud(shared, transaction, record, stage_root, checkpoint, authorize)
         phase(transaction, record, "cloud_published", shared_bytes=copied)
-    check_snapshot(cloud, expected)
-    require(verify_evidence(cloud.parent, record["id"], expected)
+    shared.verify_snapshot(expected)
+    require(shared.evidence(record["id"], expected)
             == evidence_record(device, record, expected), "evidence_mismatch")
     verify_preservation(transaction, record)
     if current_phase == "complete":
@@ -565,7 +557,7 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
             copied = 0
             for name, content in expected["files"].items():
                 if existing.get(name) != content:
-                    copied += copy_tree(device / "files", name, object_path(cloud, content), content)
+                    copied += copy_tree(device / "files", name, shared.object_source(content), content)
                     checkpoint("local_file")
             phase(transaction, record, "local_published", local_bytes=copied)
         require(inventory(device / "files") == expected["files"], "local_integrity")
@@ -577,10 +569,10 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         save(device / "game", {"settled": True, "unsent": False})
         phase(transaction, record, "complete", error=None)
         checkpoint("after_complete")
-    latest = cloud_head(cloud)["snapshot"]
+    latest = shared.head()["snapshot"]
     require(latest == expected or latest["generation"] > expected["generation"], "cloud_state_unknown")
     finalize_outcome(device, record, expected, latest, inventory_stamp=fingerprint(device / "files"))
-    clear_cloud_pending(cloud, transaction)
+    shared.release(transaction.name)
     checkpoint("after_shared_clear")
     clean_staging(cloud, record)
     phase(transaction, record, "complete", error=None, finalized=True)
@@ -620,7 +612,7 @@ def inspect_handoff(root, *, details=False):
         require(owner is None or owner == head["snapshot"]["transaction"], "cloud_state_unknown")
         evidence = None
         if owner:
-            evidence = verify_evidence(cloud.parent, owner, head["snapshot"])
+            evidence = LocalShared(cloud).evidence(owner, head["snapshot"])
             require(evidence["plan"] == plan(evidence["before"], evidence["action"])
                     and evidence["plan"]["winners"] == head["snapshot"]["files"],
                     "evidence_plan_mismatch")

@@ -57,7 +57,15 @@ async function main() {
     await pad(0);
     await heading('同期対象').waitFor();
     await choose(/セーブデータ/);
-    await page.getByRole('button',{name:'セーブデータ 有効'}).waitFor();
+    await page.getByRole('button',{name:/セーブデータ.*dummy-format-v1.*有効/}).first().waitFor();
+    await page.getByRole('button',{name:/セーブデータ.*dummy-format-v2/}).waitFor();
+    await page.getByRole('button',{name:/月面の架空探検/}).waitFor();
+    await page.getByRole('button',{name:/セーブステート.*星を巡る/}).waitFor();
+    const invalid = await page.request.post(`http://127.0.0.1:${port}/api/action`,{
+      data:{action:'online',value:'false'}
+    });
+    assert.equal(invalid.status(),400);
+    assert.deepEqual(await invalid.json(),{error:'invalid_request'});
     await pad(1);
     await choose('設定');
     await heading('設定').waitFor();
@@ -83,6 +91,7 @@ async function main() {
     await screenshot('cloud-sync-r4-conflict.png');
     await choose('端末版を採用');
     await heading('採用前確認').waitFor();
+    await screenshot('cloud-sync-r5-adoption.png');
     await choose('確認して実行');
     await waitText('同期・照合完了');
     await choose('ホームに戻る');
@@ -93,10 +102,13 @@ async function main() {
     await heading('旧版復元').waitFor();
     await choose(/セーブデータ/);
     await heading('復元できる旧版').waitFor();
-    await choose(new RegExp(remote.slice(0,12)));
+    assert(await page.getByRole('button',{name:/game\.srm/}).count() >= 2);
+    await choose(/game\.srm.*dummy-peer/);
     await heading('復元前確認').waitFor();
+    await page.getByText(/採用版　選択した旧版/).waitFor();
+    await page.getByText(/現行版は、反映前に保全/).waitFor();
     assert.equal(await page.locator('.version code').first().innerText(),remote);
-    await screenshot('cloud-sync-r4-restore.png');
+    await screenshot('cloud-sync-r5-restore.png');
     await choose('確認して実行');
     await waitText('同期・照合完了');
     assert.equal(await page.evaluate(()=>document.querySelector('main').offsetWidth),640);

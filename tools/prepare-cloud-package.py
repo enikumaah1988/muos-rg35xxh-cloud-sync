@@ -16,7 +16,7 @@ def main():
     (output / "mux_launch.sh").chmod(0o755)
     runtime = output / "tools"
     runtime.mkdir()
-    for file in ("run-cloud-app.py", "cloud_app.py", "cloud_adapters.py", "cloud_sync.py",
+    for file in ("run-cloud-app.py", "probe-cloud-native.py", "cloud_app.py", "cloud_adapters.py", "cloud_shared.py", "cloud_sync.py",
                  "sync_lab.py", "sync_lab_storage.py", "sync_lab_safety.py",
                  "sync_lab_actions.py", "sync_lab_game.py"):
         shutil.copyfile(project / "tools" / file, runtime / file)
