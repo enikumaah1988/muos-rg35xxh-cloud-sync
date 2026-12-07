@@ -2,15 +2,16 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from uuid import uuid4
 
 from cloud_sync import SyncError, choose_version, validate_names
 from sync_lab_storage import (
-    directory, expected_bytes, inventory, lock, new_dir, read, require, save, write_tree,
+    check_file, copy_tree, directory, flush_dir, inventory, lock, new_dir, read, require, save,
 )
 
-SCHEMA = 1
+SCHEMA = 2
 EMPTY = {"generation": 0, "transaction": None, "files": {}}
 TERMINAL = {"complete", "stale", "deferred"}
 PHASES = (
@@ -34,6 +35,7 @@ def create_lab(root):
     new_dir(root / "staging")
     cloud = new_dir(root / "cloud")
     new_dir(cloud / "generations")
+    new_dir(cloud / "objects")
     (cloud / "gate").touch()
     save(cloud / "head", {"snapshot": EMPTY, "pending": None})
 
@@ -59,6 +61,7 @@ def register(root, name):
     (device / "gate").touch()
     save(device / "baseline", EMPTY)
     save(device / "pending", None)
+    save(device / "start", None)
     save(device / "policy", {"enabled": True})
     save(device / "game", {"settled": True, "unsent": False})
 
@@ -67,20 +70,27 @@ def cloud_head(cloud):
     return read(cloud / "head")
 
 
-def cloud_files(cloud, snapshot):
-    operation = snapshot["transaction"]
-    require(isinstance(operation, str) and re.fullmatch(r"[0-9a-f]{32}", operation),
-            "invalid_generation")
-    return directory(directory(cloud / "generations") / operation) / "files"
+def object_path(cloud, content):
+    require(re.fullmatch(r"[0-9a-f]{64}", content), "invalid_digest")
+    return directory(cloud / "objects") / content
 
 
 def check_snapshot(cloud, snapshot):
-    if snapshot != EMPTY:
-        require(inventory(cloud_files(cloud, snapshot)) == snapshot["files"], "cloud_integrity")
+    if snapshot == EMPTY:
+        return
+    operation = snapshot["transaction"]
+    require(re.fullmatch(r"[0-9a-f]{32}", operation), "invalid_generation")
+    require(read(directory(cloud / "generations") / operation) == snapshot, "cloud_integrity")
+    for content in set(snapshot["files"].values()):
+        try:
+            check_file(object_path(cloud, content), content)
+        except (SyncError, OSError) as error:
+            raise SyncError("cloud_integrity") from error
 
 
 def journals(device):
     pending = read(device / "pending")
+    require(read(device / "start") is None, "start_recovery_required")
     active = (None, None)
     for transaction in sorted((device / "transactions").iterdir()):
         require(transaction.is_dir() and not transaction.is_symlink(), "invalid_transaction")
@@ -123,8 +133,57 @@ def phase(transaction, record, value, **fields):
 
 
 def snapshot(record):
+    winners = record["plan"]["winners"]
+    if winners == record["head"]["files"]:
+        return record["head"]
     return {"generation": record["head"]["generation"] + 1,
-            "transaction": record["id"], "files": record["plan"]["winners"]}
+            "transaction": record["id"], "files": winners}
+
+
+def finish_start(device, cloud, intent, checkpoint, transaction_id=None):
+    require(isinstance(intent, dict) and isinstance(intent.get("record"), dict)
+            and isinstance(intent.get("sealed"), bool), "invalid_start")
+    record = intent["record"]
+    operation = record.get("id")
+    require(isinstance(operation, str) and re.fullmatch(r"[0-9a-f]{32}", operation)
+            and record.get("schema") == SCHEMA and record.get("phase") == "preflight",
+            "invalid_start")
+    require(transaction_id in (None, operation), "wrong_transaction")
+    folder = device / "transactions" / operation
+    pending = read(device / "pending")
+    require(pending in (None, operation), "start_pending_mismatch")
+    head = cloud_head(cloud)
+    require(head["pending"] != operation and head["snapshot"]["transaction"] != operation
+            and not (cloud / "generations" / operation).exists(), "start_publication_unknown")
+    require(head["pending"] is None, "cloud_recovery_required")
+    require(read(device / "baseline") == record["baseline_before"], "baseline_changed")
+    check_snapshot(cloud, head["snapshot"])
+    if head["snapshot"] != record["head"]:
+        require(head["snapshot"]["generation"] > record["head"]["generation"], "start_generation_changed")
+        check_snapshot(cloud, record["head"])
+    check_snapshot(cloud, record["baseline_before"])
+    require(inventory(device / "files") == record["before"]["local"], "start_local_changed")
+    if pending is None:
+        save(device / "pending", operation)
+        checkpoint("start_pending")
+    if not os.path.lexists(folder):
+        require(not intent["sealed"], "journal_missing")
+        new_dir(folder)
+        checkpoint("start_directory")
+    directory(folder)
+    journal = folder / "journal"
+    require(all(path.name == "journal" or path.name.startswith(".sync-tmp-")
+                for path in folder.iterdir()), "start_artifacts_unknown")
+    if os.path.lexists(journal):
+        require(read(journal) == record, "start_journal_mismatch")
+    else:
+        require(not intent["sealed"], "journal_missing")
+        save(journal, record, hook=lambda step: checkpoint("start_journal_" + step))
+    flush_dir(folder)
+    save(device / "start", {**intent, "sealed": True})
+    checkpoint("start_sealed")
+    save(device / "start", None)
+    return folder, record
 
 
 def prepare(root, name, *, online=True, checkpoint=lambda _: None):
@@ -142,21 +201,27 @@ def prepare(root, name, *, online=True, checkpoint=lambda _: None):
         shared = head["snapshot"]
         baseline = read(device / "baseline")
         check_snapshot(cloud, shared)
-        check_snapshot(cloud, baseline)
+        if baseline != shared:
+            check_snapshot(cloud, baseline)
         before = {"local": inventory(device / "files"), "remote": shared["files"],
                   "baseline": baseline["files"]}
+        if baseline == shared and before["local"] == shared["files"]:
+            if read(device / "game")["unsent"]:
+                save(device / "game", {"settled": True, "unsent": False})
+            return "noop"
         operation = uuid4().hex
-        save(device / "pending", operation)
-        transaction = new_dir(device / "transactions" / operation)
-        record = {"id": transaction.name, "schema": SCHEMA,
+        record = {"id": operation, "schema": SCHEMA, "phase": "preflight",
                   "mode": "initial" if baseline == EMPTY else "normal",
                   "head": shared, "baseline_before": baseline, "before": before,
                   "error": None, "finalized": False}
-        phase(transaction, record, "preflight")
+        intent = {"record": record, "sealed": False}
+        save(device / "start", intent, hook=lambda step: checkpoint("start_intent_" + step))
+        checkpoint("start_intent")
+        transaction, record = finish_start(device, cloud, intent, checkpoint)
         checkpoint("preflight")
         phase(transaction, record, "planned", plan=plan(before))
         checkpoint("planned")
-        return transaction.name
+        return operation
 
 
 def allowed_local(device, record, *, published):
@@ -171,87 +236,118 @@ def allowed_local(device, record, *, published):
         require(content in (before.get(name), winners[name]), "local_changed")
 
 
+def source_for(device, cloud, record, name, content):
+    if content in (record["before"]["remote"].get(name), record["before"]["baseline"].get(name)):
+        return object_path(cloud, content)
+    require(content == record["before"]["local"].get(name), "missing_source")
+    return device / "files" / name
+
+
 def archive_versions(device, cloud, transaction, record, limit, checkpoint):
     path = transaction / "archive"
-    if not path.exists():
-        new_dir(path)
-    directory(path)
-    sources = {"local": device / "files"}
-    for side, key in (("remote", "head"), ("baseline", "baseline_before")):
-        if record[key] != EMPTY:
-            sources[side] = cloud_files(cloud, record[key])
-    total = 0
+    total, copied = 0, 0
     seen = set()
-    for side, entries in record["before"].items():
-        for name, content in sorted(entries.items()):
-            if content in seen:
+    for name, entries in record["plan"]["keep"].items():
+        for entry in entries.values():
+            content = entry["sha256"]
+            if entry["category"] == "official" or content in seen:
                 continue
             seen.add(content)
-            data = expected_bytes(sources[side] / name, content)
-            total += len(data)
+            source = source_for(device, cloud, record, name, content)
+            total += source.stat().st_size
             require(limit is None or total <= limit, "archive_full")
-            archived = path / content
+            if not path.exists():
+                new_dir(path)
+            archived = directory(path) / content
             if archived.exists():
-                expected_bytes(archived, content)
+                check_file(archived, content)
             else:
-                write_tree(path, content, data)
+                copied += copy_tree(path, content, source, content)
                 checkpoint("archive_file")
+    return copied
 
 
-def stage(staging, transaction, record, rclone, limit, checkpoint, pass_fds):
-    directory = new_dir(staging / uuid4().hex)
-    left, right = (new_dir(directory / side) for side in ("left", "right"))
-    work = new_dir(directory / "work")
-    config = directory / "empty.conf"
+def changes(record):
+    before = record["before"]
+    return {name: content for name, content in record["plan"]["winners"].items()
+            if content != before["local"].get(name) or content != before["remote"].get(name)}
+
+
+def stage(device, cloud, transaction, record, rclone, limit, checkpoint, pass_fds):
+    delta = changes(record)
+    if not delta:
+        return None, 0
+    stage_id = uuid4().hex
+    phase(transaction, record, "archived", attempts=[*record.get("attempts", []), stage_id])
+    folder = new_dir(cloud.parent / "staging" / stage_id)
+    left, right = (new_dir(folder / side) for side in ("left", "right"))
+    work = new_dir(folder / "work")
+    config = folder / "empty.conf"
     config.touch()
     total = 0
-    for name, content in record["plan"]["winners"].items():
-        data = expected_bytes(transaction / "archive" / content, content)
-        total += 2 * len(data)
+    for name, content in delta.items():
+        source = source_for(device, cloud, record, name, content)
+        total += 2 * source.stat().st_size
         require(limit is None or total <= limit, "stage_full")
         origin = left if record["before"]["local"].get(name) == content else right
-        write_tree(origin, name, data)
+        copy_tree(origin, name, source, content)
         checkpoint("stage_file")
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
     result = subprocess.run(
         [str(rclone.resolve(strict=True)), "--config", str(config), "--cache-dir",
-         str(directory / "cache"), "bisync", str(left), str(right), "--workdir",
+         str(folder / "cache"), "bisync", str(left), str(right), "--workdir",
          str(work), "--compare", "size,checksum", "--resync"],
-        env=env, cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
+        env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
     )
     require(result.returncode == 0, "bisync_failed")
-    require(inventory(left) == inventory(right) == record["plan"]["winners"], "stage_integrity")
-    return directory.name
+    require(inventory(left) == inventory(right) == delta, "stage_integrity")
+    checkpoint("stage_verified")
+    return folder / "left", total
 
 
 def verify_preservation(transaction, record):
     winners = record["plan"]["winners"]
     keep = record["plan"]["keep"]
-    archive = directory(transaction / "archive")
     for side, manifest in record["before"].items():
         for name, content in manifest.items():
             entry = keep.get(name, {}).get(side)
             require(entry and entry["sha256"] == content, "unexplained_loss")
             category = entry["category"]
-            expected_bytes(archive / content, content)
             if category == "official":
                 require(winners.get(name) == content, "unexplained_loss")
             else:
                 require(category in {"archive", "conflict"}, "unexplained_loss")
+                check_file(directory(transaction / "archive") / content, content)
 
 
-def publish_cloud(cloud, transaction, record, stage_root):
+def publish_cloud(cloud, transaction, record, stage_root, checkpoint):
     next_snapshot = snapshot(record)
-    generation = directory(cloud / "generations") / transaction.name
-    if not generation.exists():
-        new_dir(generation)
-    files = directory(generation) / "files"
-    if not files.exists():
-        new_dir(files)
+    if next_snapshot == record["head"]:
+        return 0
+    copied = 0
     for name, content in next_snapshot["files"].items():
-        write_tree(files, name, expected_bytes(stage_root / name, content))
+        obj = object_path(cloud, content)
+        if obj.exists():
+            check_file(obj, content)
+        else:
+            copied += copy_tree(obj.parent, content, stage_root / name, content)
+            checkpoint("generation_object")
+    save(directory(cloud / "generations") / transaction.name, next_snapshot)
+    checkpoint("generation_manifest")
     check_snapshot(cloud, next_snapshot)
     save(cloud / "head", {"snapshot": next_snapshot, "pending": transaction.name})
+    checkpoint("after_cloud")
+    return copied
+
+
+def clean_staging(cloud, record):
+    staging = directory(cloud.parent / "staging")
+    for attempt in record.get("attempts", []):
+        require(re.fullmatch(r"[0-9a-f]{32}", attempt), "invalid_stage")
+        path = staging / attempt
+        if path.exists():
+            shutil.rmtree(directory(path))
+            flush_dir(staging)
 
 
 def clear_cloud_pending(cloud, transaction):
@@ -266,6 +362,10 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
     cloud = device.parent.parent / "cloud"
     with lock(device / "gate") as device_fd, lock(cloud / "gate") as cloud_fd:
         require(read(device / "game")["settled"], "save_unsettled")
+        intent = read(device / "start")
+        if intent is not None:
+            require(recover, "start_recovery_required")
+            finish_start(device, cloud, intent, checkpoint, transaction_id)
         transaction, record = journals(device)
         if transaction_id is not None:
             require(re.fullmatch(r"[0-9a-f]{32}", transaction_id), "invalid_transaction")
@@ -282,6 +382,7 @@ def advance(root, name, rclone, *, recover=False, archive_limit=None, stage_limi
                 "recovery_required")
         if record["phase"] in {"stale", "deferred"}:
             require(recover and record["finalized"], "recovery_required")
+            clean_staging(cloud, record)
             save(device / "pending", None)
             return "replan" if record["phase"] == "stale" else "deferred"
         if not read(device / "policy")["enabled"]:
@@ -309,34 +410,34 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         phase(transaction, record, "planned", plan=plan(record["before"]))
     require(record["plan"] == plan(record["before"]), "invalid_plan")
     expected = snapshot(record)
+    shared_changed = expected != record["head"]
     before_publication = current_phase in {"preflight", "planned", "archived", "staged"}
-    if before_publication and head["snapshot"] not in (record["head"], expected):
-        require(head["pending"] != transaction.name, "cloud_state_unknown")
-        allowed_local(device, record, published=False)
-        phase(transaction, record, "stale", finalized=True, error="generation_changed")
-        save(device / "pending", None)
-        return "replan"
-    if current_phase != "complete":
-        require(head["snapshot"] in (record["head"], expected), "cloud_state_unknown")
-        require(head["snapshot"] != expected or head["pending"] == transaction.name,
-                "cloud_state_unknown")
-        require(head["snapshot"] == expected or before_publication, "cloud_state_unknown")
+    already_published = shared_changed and head == {"snapshot": expected, "pending": transaction.name}
     baseline = read(device / "baseline")
     require(baseline == record["baseline_before"] or (
         current_phase in {"verified", "baseline_committed", "complete"} and baseline == expected
     ), "baseline_changed")
-    if head["snapshot"] == record["head"] and before_publication:
+    if before_publication and head["snapshot"] != record["head"] and not already_published:
+        allowed_local(device, record, published=False)
+        phase(transaction, record, "stale", finalized=True, error="generation_changed")
+        clean_staging(cloud, record)
+        save(device / "pending", None)
+        return "replan"
+    if shared_changed and current_phase != "complete":
+        require(already_published or before_publication and head["snapshot"] == record["head"],
+                "cloud_state_unknown")
+    if before_publication and not already_published:
         allowed_local(device, record, published=False)
         check_snapshot(cloud, record["head"])
         check_snapshot(cloud, record["baseline_before"])
-        archive_versions(device, cloud, transaction, record, archive_limit, checkpoint)
+        archived = archive_versions(device, cloud, transaction, record, archive_limit, checkpoint)
         verify_preservation(transaction, record)
-        phase(transaction, record, "archived")
-        staging = cloud.parent / "staging"
-        stage_name = stage(staging, transaction, record, rclone, stage_limit, checkpoint, pass_fds)
-        phase(transaction, record, "staged", stage=stage_name)
-        publish_cloud(cloud, transaction, record, staging / stage_name / "left")
-        checkpoint("after_cloud")
+        phase(transaction, record, "archived", archived_bytes=archived)
+        stage_root, staged = stage(device, cloud, transaction, record, rclone, stage_limit,
+                                  checkpoint, pass_fds)
+        phase(transaction, record, "staged", staged_bytes=staged)
+        copied = publish_cloud(cloud, transaction, record, stage_root, checkpoint)
+        phase(transaction, record, "cloud_published", shared_bytes=copied)
     check_snapshot(cloud, expected)
     verify_preservation(transaction, record)
     if current_phase == "complete":
@@ -346,10 +447,13 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         if before_publication or current_phase in {"cloud_published", "local_published"}:
             phase(transaction, record, "cloud_published")
             allowed_local(device, record, published=True)
+            existing = inventory(device / "files")
+            copied = 0
             for name, content in expected["files"].items():
-                write_tree(device / "files", name, expected_bytes(cloud_files(cloud, expected) / name, content))
-                checkpoint("local_file")
-            phase(transaction, record, "local_published")
+                if existing.get(name) != content:
+                    copied += copy_tree(device / "files", name, object_path(cloud, content), content)
+                    checkpoint("local_file")
+            phase(transaction, record, "local_published", local_bytes=copied)
         require(inventory(device / "files") == expected["files"], "local_integrity")
         phase(transaction, record, "verified")
         checkpoint("before_baseline")
@@ -360,7 +464,10 @@ def resume(device, cloud, transaction, record, rclone, archive_limit, stage_limi
         phase(transaction, record, "complete", error=None)
         checkpoint("after_complete")
     clear_cloud_pending(cloud, transaction)
+    checkpoint("after_shared_clear")
+    clean_staging(cloud, record)
     phase(transaction, record, "complete", error=None, finalized=True)
+    checkpoint("before_local_clear")
     save(device / "pending", None)
     return "ok"
 
@@ -380,5 +487,19 @@ def defer_before_publication(root, name):
                 and read(device / "baseline") == record["baseline_before"], "recovery_required")
         require(inventory(device / "files") == record["before"]["local"], "local_changed")
         phase(transaction, record, "deferred", finalized=True)
+        clean_staging(cloud, record)
         save(device / "pending", None)
         return "deferred"
+
+
+def inspect_handoff(root):
+    """共有側の事実を照合する。旧所有端末の権限を変更しない。"""
+    cloud = checked_root(root) / "cloud"
+    directory(cloud)
+    with lock(cloud / "gate"):
+        head = cloud_head(cloud)
+        check_snapshot(cloud, head["snapshot"])
+        owner = head["pending"]
+        require(owner is None or owner == head["snapshot"]["transaction"], "cloud_state_unknown")
+        return {"generation": head["snapshot"]["generation"], "operation": owner,
+                "status": "owner_recovery_required" if owner else "idle"}

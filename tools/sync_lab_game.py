@@ -20,11 +20,37 @@ def set_enabled(root, name, enabled):
         save(device / "policy", {"enabled": enabled})
 
 
+def status_locked(device, online):
+    game = read(device / "game")
+    try:
+        pending = journals(device)[0] is not None
+    except (SyncError, OSError):
+        pending = True
+    conflicts = []
+    if not pending:
+        for transaction in sorted((device / "transactions").iterdir()):
+            record = read(transaction / "journal")
+            if record["phase"] == "complete" and record["plan"]["conflicts"]:
+                conflicts.append(transaction.name)
+    return {"recovery": pending, "unsettled": not game["settled"], "unsent": game["unsent"],
+            "conflicts": conflicts, "offline": not online,
+            "synced": not (pending or conflicts or not game["settled"] or game["unsent"])}
+
+
+def game_status(root, name, *, online=True):
+    device = device_path(root, name)
+    with lock(device / "gate"):
+        return status_locked(device, online)
+
+
 @contextmanager
 def game_session(root, name):
     device = device_path(root, name)
     with lock(device / "gate") as gate_fd:
-        require(journals(device)[0] is None, "recovery_required")
+        status = status_locked(device, True)
+        require(not status["recovery"], "recovery_required")
+        require(not status["unsettled"], "save_unsettled")
+        require(not status["conflicts"], "unresolved_conflict")
         # ランチャーはエミュレーターにもロック記述子を継承させる。
         save(device / "game", {"settled": False, "unsent": True})
         yield gate_fd

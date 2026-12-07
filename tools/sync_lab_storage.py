@@ -43,14 +43,18 @@ def new_dir(path):
     return path
 
 
-def atomic(path, data, scratch=None):
+def replace_stream(path, writer, scratch=None, hook=None):
     fd, temporary = tempfile.mkstemp(dir=scratch or path.parent, prefix=".sync-tmp-")
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
+            writer(stream)
             stream.flush()
             os.fsync(stream.fileno())
+        if hook:
+            hook("synced")
         os.replace(temporary, path)
+        if hook:
+            hook("replaced")
         flush_dir(path.parent)
         if scratch is not None:
             flush_dir(scratch)
@@ -58,8 +62,21 @@ def atomic(path, data, scratch=None):
         Path(temporary).unlink(missing_ok=True)
 
 
-def save(path, value):
-    atomic(path, canonical({"payload": value, "sha256": digest(canonical(value))}))
+def atomic(path, data, scratch=None, hook=None):
+    def writer(stream):
+        if hook:
+            split = len(data) // 2
+            stream.write(data[:split])
+            stream.flush()
+            hook("writing")
+            stream.write(data[split:])
+        else:
+            stream.write(data)
+    replace_stream(path, writer, scratch, hook)
+
+
+def save(path, value, hook=None):
+    atomic(path, canonical({"payload": value, "sha256": digest(canonical(value))}), hook=hook)
 
 
 def read(path):
@@ -108,26 +125,42 @@ def inventory(root):
     return result
 
 
-def expected_bytes(path, expected):
+def check_file(path, expected):
     regular_file(path)
-    data = path.read_bytes()
-    require(digest(data) == expected, "content_changed")
-    return data
+    with path.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == expected, "content_changed")
 
 
-def write_tree(root, name, content):
+def tree_target(root, name):
     directory(root)
     path = root / name
-    relative = path.parent.relative_to(root)
     parent = root
-    for part in relative.parts:
+    for part in path.parent.relative_to(root).parts:
         parent = parent / part
         if not parent.exists():
             new_dir(parent)
         directory(parent)
-    # クラッシュ時の作業ファイルをエミュレーターの探索範囲外に残す。
+    # 作業ファイルはエミュレーターの探索範囲外に置く。
     scratch = root.parent / ".writes"
     if not scratch.exists():
         new_dir(scratch)
-    directory(scratch)
+    return path, directory(scratch)
+
+
+def write_tree(root, name, content):
+    path, scratch = tree_target(root, name)
     atomic(path, content, scratch)
+
+
+def copy_tree(root, name, source, expected):
+    regular_file(source)
+    path, scratch = tree_target(root, name)
+    def writer(output):
+        checksum = hashlib.sha256()
+        with source.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                checksum.update(chunk)
+                output.write(chunk)
+        require(checksum.hexdigest() == expected, "content_changed")
+    replace_stream(path, writer, scratch)
+    return path.stat().st_size

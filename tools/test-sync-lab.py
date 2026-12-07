@@ -11,9 +11,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from cloud_sync import SyncError
-from sync_lab import advance, cloud_files, create_lab, defer_before_publication, prepare, register
-from sync_lab_game import confirm_save, game_session, run_with_deadline, set_enabled
-from sync_lab_storage import digest, inventory, new_dir, read, save, write_tree
+from sync_lab import advance, check_snapshot, create_lab, defer_before_publication, inspect_handoff, object_path, prepare, register
+from sync_lab_game import confirm_save, game_session, game_status, run_with_deadline, set_enabled
+from sync_lab_storage import digest, inventory, read, save, write_tree
 
 WORKER = Path(__file__).with_name("run-sync-lab.py")
 RCLONE = None
@@ -93,18 +93,21 @@ class LabTest(unittest.TestCase):
         self.assertIsNone(read(self.device(name) / "pending"))
         manifest = {path: digest(data) for path, data in expected.items()}
         state = self.baseline(name)
-        self.assertEqual(state["transaction"], operation)
+        self.assertEqual(state["transaction"], operation if manifest != record["head"]["files"]
+                         else record["head"]["transaction"])
         self.assertEqual(state["files"], manifest)
         self.assertEqual(self.head(), {"snapshot": state, "pending": None})
         self.assertEqual(inventory(self.files(name)), manifest)
-        self.assertEqual(inventory(cloud_files(self.cloud, state)), manifest)
+        check_snapshot(self.cloud, state)
         for path, data in expected.items():
             self.assertEqual((self.files(name) / path).read_bytes(), data)
-            self.assertEqual((cloud_files(self.cloud, state) / path).read_bytes(), data)
-        for side in record["before"].values():
-            for content in side.values():
-                archive = self.device(name) / "transactions" / operation / "archive" / content
-                self.assertEqual(digest(archive.read_bytes()), content)
+            self.assertEqual(object_path(self.cloud, digest(data)).read_bytes(), data)
+        for before in record["plan"]["keep"].values():
+            for entry in before.values():
+                content = entry["sha256"]
+                if entry["category"] != "official":
+                    archive = self.device(name) / "transactions" / operation / "archive" / content
+                    self.assertEqual(digest(archive.read_bytes()), content)
 
     def test_single_and_both_missing_restore(self):
         self.put("a", "snes/game.srm", b"original")
@@ -115,9 +118,9 @@ class LabTest(unittest.TestCase):
         # 共有側での正当な外部世代更新を模擬し、旧世代はそのまま保全する。
         current = self.head()["snapshot"]
         external = "f" * 32
-        new_dir(new_dir(self.cloud / "generations" / external) / "files")
-        save(self.cloud / "head", {"pending": None, "snapshot": {
-            "generation": current["generation"] + 1, "transaction": external, "files": {}}})
+        external_snapshot = {"generation": current["generation"] + 1, "transaction": external, "files": {}}
+        save(self.cloud / "generations" / external, external_snapshot)
+        save(self.cloud / "head", {"pending": None, "snapshot": external_snapshot})
         (self.files("a") / "snes/game.srm").unlink()
         self.assert_complete("a", self.sync("a"), {"snes/game.srm": b"original"})
 
@@ -130,7 +133,9 @@ class LabTest(unittest.TestCase):
         self.assertEqual(self.journal("a", update)["plan"]["keep"]["game.srm"]["remote"]["category"], "archive")
         old = self.archive("a", update, b"old")
         self.put("a", "game.srm", old)
-        self.assert_complete("a", self.sync("a"), {"game.srm": b"old"})
+        restoration = self.sync("a")
+        self.assert_complete("a", restoration, {"game.srm": b"old"})
+        self.assertEqual(self.journal("a", restoration)["shared_bytes"], 0)
 
     def test_initial_and_normal_conflicts(self):
         self.put("a", "game.srm", b"remote initial")
@@ -177,8 +182,13 @@ class LabTest(unittest.TestCase):
                 # 毎回、新しい端末で初回失敗を再現する。
                 device = f"fresh{index}"
                 register(self.root, device)
+                self.put("a", "game.srm", b"remote")
+                self.put("a", "download.srm", b"download")
+                if index == 0:
+                    self.sync("a")
                 self.put(device, "game.srm", b"initial")
-                self.put(device, "second.srm", b"second")
+                unique = f"new{index}.srm"
+                self.put(device, unique, b"second")
                 previous = self.head()["snapshot"]
                 if point == "preflight":
                     process = self.paused(device, "prepare", point)
@@ -197,7 +207,9 @@ class LabTest(unittest.TestCase):
                     self.assertEqual(self.head()["pending"], operation)
                 self.assertFalse(self.journal(device, operation)["finalized"])
                 self.recover(device, operation)
-                self.assert_complete(device, operation, {"game.srm": b"initial", "second.srm": b"second"})
+                expected = {"game.srm": b"remote", "download.srm": b"download",
+                            **{f"new{i}.srm": b"second" for i in range(index + 1)}}
+                self.assert_complete(device, operation, expected)
                 self.recover(device, operation)
                 self.assertEqual(self.head()["snapshot"]["generation"], previous["generation"] + 1)
 
@@ -221,6 +233,8 @@ class LabTest(unittest.TestCase):
         self.assert_complete("b", operation, {"game.srm": b"new", "second.srm": b"new second"})
 
     def test_capacity_failure_keeps_old_data_and_retries(self):
+        self.put("c", "game.srm", b"prior")
+        self.sync("c")
         for name, key in (("a", "archive_limit"), ("b", "stage_limit")):
             with self.subTest(key=key):
                 self.put(name, "game.srm", b"data")
@@ -234,7 +248,7 @@ class LabTest(unittest.TestCase):
                 self.assertEqual((self.files(name) / "game.srm").read_bytes(), b"data")
                 self.assertEqual(self.journal(name, operation)["error"], key.replace("limit", "full"))
                 self.recover(name, operation)
-                self.assert_complete(name, operation, {"game.srm": b"data"})
+                self.assert_complete(name, operation, {"game.srm": b"prior"})
 
     def test_journal_corruption_or_loss_stops_before_writing(self):
         for name in ("a", "b", "c"):
@@ -258,9 +272,12 @@ class LabTest(unittest.TestCase):
             self.assertEqual((self.files(name) / "game.srm").read_bytes(), b"before")
 
     def test_loss_of_archive_or_unexpected_local_write_blocks_completion(self):
+        self.put("c", "game.srm", b"old")
+        self.sync("c")
         for name in ("a", "b"):
             with self.subTest(device=name):
                 self.put(name, "game.srm", b"new")
+                self.put(name, f"{name}.srm", b"publish")
                 operation = prepare(self.root, name)
                 process = self.paused(name, "apply", "after_cloud")
                 self.kill_worker(process)
@@ -377,7 +394,7 @@ class LabTest(unittest.TestCase):
             pass
         self.assertEqual(self.journal("a", operation)["phase"], "archived")
         self.assertEqual(self.head()["snapshot"]["generation"], 0)
-        self.assertEqual(self.archive("a", operation, b"save"), b"save")
+        self.assertFalse((self.device("a") / "transactions" / operation / "archive").exists())
         self.assertEqual((self.files("a") / "game.srm").read_bytes(), b"save")
         self.recover("a", operation)
         self.assert_complete("a", operation, {"game.srm": b"save"})
@@ -400,14 +417,125 @@ class LabTest(unittest.TestCase):
         self.put("a", "game.srm", b"original")
         operation = self.sync("a")
         shared = self.head()
-        (cloud_files(self.cloud, shared["snapshot"]) / "game.srm").unlink()
+        object_path(self.cloud, digest(b"original")).unlink()
         with self.assertRaisesRegex(SyncError, "cloud_integrity"):
             prepare(self.root, "a")
         self.assertEqual(self.head(), shared)
         self.assertEqual(self.baseline("a"), shared["snapshot"])
         self.assertIsNone(read(self.device("a") / "pending"))
-        self.assertEqual(self.archive("a", operation, b"original"), b"original")
+        self.assertEqual(self.journal("a", operation)["plan"]["keep"]["game.srm"]["local"]["category"], "official")
         self.assertEqual((self.files("a") / "game.srm").read_bytes(), b"original")
+
+
+    def test_start_interruptions_reconstruct_only_with_start_proof(self):
+        for index, point in enumerate(("start_intent_writing", "start_intent_synced",
+                                       "start_intent_replaced", "start_pending", "start_directory",
+                                       "start_journal_writing", "start_journal_synced",
+                                       "start_journal_replaced", "start_sealed")):
+            with self.subTest(point=point):
+                name = f"start{index}"
+                register(self.root, name)
+                self.put(name, f"{name}.srm", b"save")
+                original = self.head()
+                worker = self.paused(name, "prepare", point)
+                self.kill_worker(worker)
+                self.assertEqual(self.head(), original)
+                self.assertEqual(self.baseline(name)["generation"], 0)
+                self.assertEqual((self.files(name) / f"{name}.srm").read_bytes(), b"save")
+                intent = read(self.device(name) / "start")
+                if point in {"start_intent_writing", "start_intent_synced"}:
+                    self.assertIsNone(intent)
+                    self.assertIsNone(read(self.device(name) / "pending"))
+                    operation = self.sync(name)
+                else:
+                    operation = intent["record"]["id"]
+                    self.assertTrue(game_status(self.root, name)["recovery"])
+                    self.recover(name, operation)
+                self.assertEqual(self.journal(name, operation)["phase"], "complete")
+                self.assertIsNone(read(self.device(name) / "start"))
+                self.assertIsNone(read(self.device(name) / "pending"))
+
+    def test_start_evidence_distinguishes_orphan_damage_and_edit(self):
+        for name, point in (("a", "start_sealed"), ("b", "start_pending"), ("c", "start_pending")):
+            self.put(name, f"{name}.srm", b"data")
+            self.kill_worker(self.paused(name, "prepare", point))
+        intent = read(self.device("a") / "start")
+        operation = intent["record"]["id"]
+        journal = self.device("a") / "transactions" / operation / "journal"
+        save(self.device("a") / "pending", None)
+        # 開始証明が一致する孤立ジャーナルだけ再接続する。
+        self.recover("a", operation)
+        self.assertEqual(self.journal("a", operation)["phase"], "complete")
+        self.assertTrue(journal.exists())
+        operation = read(self.device("b") / "pending")
+        self.put("b", "b.srm", b"external edit")
+        with self.assertRaisesRegex(SyncError, "start_local_changed"):
+            advance(self.root, "b", RCLONE, recover=True)
+        self.assertEqual(read(self.device("b") / "pending"), operation)
+        self.assertEqual((self.files("b") / "b.srm").read_bytes(), b"external edit")
+        # 別端末が進んだ世代を検証し、古い開始計画が公開されないことを確認する。
+        previous = self.head()
+        self.assertEqual(advance(self.root, "c", RCLONE, recover=True), "replan")
+        self.assertEqual(self.head(), previous)
+        self.assertEqual(self.baseline("c")["generation"], 0)
+        self.assertEqual((self.files("c") / "c.srm").read_bytes(), b"data")
+        self.assert_complete("c", self.sync("c"), {"a.srm": b"data", "c.srm": b"data"})
+
+    def test_repeated_interruptions_and_release_boundaries(self):
+        self.put("a", "game.srm", b"changed")
+        operation = prepare(self.root, "a")
+        for action, point in (("apply", "generation_object"), ("recover", "generation_manifest"),
+                              ("recover", "after_shared_clear"), ("recover", "before_local_clear")):
+            worker = self.paused("a", action, point)
+            self.kill_worker(worker)
+            self.assertEqual(read(self.device("a") / "pending"), operation)
+            self.assertEqual((self.files("a") / "game.srm").read_bytes(), b"changed")
+            if point.startswith("generation"):
+                self.assertEqual(self.head()["snapshot"]["generation"], 0)
+                self.assertEqual(self.baseline("a")["generation"], 0)
+            else:
+                self.assertIsNone(self.head()["pending"])
+                self.assertEqual(self.baseline("a")["transaction"], operation)
+        self.recover("a", operation)
+        self.assert_complete("a", operation, {"game.srm": b"changed"})
+        self.assertEqual(self.head()["snapshot"]["generation"], 1)
+        self.assertEqual(list((self.root / "staging").iterdir()), [])
+
+    def test_lost_owner_records_never_trigger_takeover(self):
+        self.put("a", "game.srm", b"save")
+        operation = prepare(self.root, "a")
+        self.kill_worker(self.paused("a", "apply", "after_cloud"))
+        (self.device("a") / "transactions" / operation / "journal").unlink()
+        held = self.head()
+        self.assertEqual(inspect_handoff(self.root), {
+            "operation": operation, "generation": 1, "status": "owner_recovery_required"})
+        with self.assertRaisesRegex(SyncError, "record_unreadable"):
+            advance(self.root, "a", RCLONE, recover=True)
+        with self.assertRaisesRegex(SyncError, "cloud_recovery_required"):
+            prepare(self.root, "b")
+        self.assertEqual(self.head(), held)
+        self.assertEqual(self.baseline("b")["generation"], 0)
+        self.assertEqual(object_path(self.cloud, digest(b"save")).read_bytes(), b"save")
+
+    def test_persistent_conflicts_block_game_and_noop_creates_nothing(self):
+        self.put("a", "game.srm", b"remote")
+        self.sync("a")
+        self.put("b", "game.srm", b"new local")
+        prior = self.head()
+        operation = self.sync("b")
+        self.assertEqual(self.head(), prior)
+        self.assertEqual(self.archive("b", operation, b"new local"), b"new local")
+        for _ in range(10):
+            self.assertEqual(prepare(self.root, "b"), "noop")
+        self.assertEqual(len(list((self.device("b") / "transactions").iterdir())), 1)
+        self.assertEqual(len(list((self.cloud / "generations").iterdir())), 1)
+        self.assertEqual(game_status(self.root, "b", online=False), {
+            "recovery": False, "unsettled": False, "unsent": False,
+            "conflicts": [operation], "offline": True, "synced": False})
+        result = subprocess.run(self.command("b", "game"), capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unresolved_conflict", result.stderr)
+        self.assertEqual((self.files("b") / "game.srm").read_bytes(), b"remote")
 
 
 if __name__ == "__main__":
